@@ -122,13 +122,23 @@ describe("protocol", () => {
   });
 
   test("the catalog lists descriptors sorted by command, with JSON schemas", async () => {
-    const { body } = await request("/v1/catalog");
-    const catalog = body as unknown as Catalog;
+    const response = await fetch(`${engine.url}/v1/catalog`, { headers: { authorization: `Bearer ${engine.token}` } });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("application/json; charset=utf-8");
+    const text = await response.text();
+    const catalog = JSON.parse(text) as Catalog;
     const echo = catalog.entries.find((entry) => entry.name === "test_echo")!;
     expect(echo).toMatchObject({ command: ["test", "echo"], risk: "read", positional: ["message"] });
     expect((echo.input as { properties: Record<string, unknown> }).properties).toHaveProperty("tags");
     const commands = catalog.entries.map((entry) => entry.command.join(" "));
     expect(commands).toEqual([...commands].sort());
+    const again = await fetch(`${engine.url}/v1/catalog`, { headers: { authorization: `Bearer ${engine.token}` } });
+    expect(await again.text()).toBe(text);
+    engine.catalog.register(
+      defineEntry({ name: "cache_probe", command: ["cache", "probe"], summary: "probe", risk: "read", scope: "global", input: Type.Object({}), run: async () => ({ text: "" }) }),
+    );
+    const updated = (await request("/v1/catalog")).body as unknown as Catalog;
+    expect(updated.entries.map((item) => item.name)).toContain("cache_probe");
   });
 
   test("a call returns its result, with defaults applied and the caller's folder", async () => {

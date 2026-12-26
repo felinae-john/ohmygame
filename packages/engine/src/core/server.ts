@@ -103,6 +103,8 @@ export function createEngineServer(options: ServerOptions): Server {
     timer?: NodeJS.Timeout;
   }
   const streamUploads = new Map<string, StreamUpload>();
+  /** Formatted SSE frame per published event, shared across every connected stream. */
+  const eventFrames = new WeakMap<object, string>();
   const disposeStreamUpload = async (id: string): Promise<boolean> => {
     const session = streamUploads.get(id);
     if (!session) return false;
@@ -221,7 +223,10 @@ export function createEngineServer(options: ServerOptions): Server {
     if (route === "GET catalog" && parts.length === 2) {
       const settle = Math.min(Number(url.searchParams.get("settle") ?? 0) || 0, MAX_SETTLE_MS);
       if (settle > 0) await options.settled?.(settle);
-      return send(response, 200, options.catalog.document());
+      const text = options.catalog.json();
+      response.writeHead(200, { "content-type": "application/json; charset=utf-8", "content-length": Buffer.byteLength(text) });
+      response.end(text);
+      return;
     }
     if (route === "POST call" && parts.length === 3) return call(request, response, decodeSegment(parts[2]!), url);
     if (route === "GET jobs" && parts.length === 2) {
@@ -634,7 +639,14 @@ export function createEngineServer(options: ServerOptions): Server {
         return false;
       }
     };
-    const write = (event: { id: number; type: string }): boolean => safeWrite(`id: ${event.id}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+    const write = (event: { id: number; type: string }): boolean => {
+      let frame = eventFrames.get(event);
+      if (frame === undefined) {
+        frame = `id: ${event.id}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+        eventFrames.set(event, frame);
+      }
+      return safeWrite(frame);
+    };
     const waitDrain = (): Promise<void> =>
       new Promise<void>((resolve) => {
         if (closed || response.destroyed || response.writableEnded) return resolve();

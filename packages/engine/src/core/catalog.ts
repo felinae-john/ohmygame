@@ -127,6 +127,7 @@ export class EntryCatalog {
   readonly #entries = new Map<string, Entry>();
   readonly #commands = new Map<string, string>();
   readonly #groups = new Map<string, string[]>();
+  #cached: { doc: Catalog; json?: string } | undefined;
   /** Called after a group's entries change while the engine runs. */
   onChange: (() => void) | undefined;
 
@@ -170,6 +171,7 @@ export class EntryCatalog {
   }
 
   register(...entries: Entry[]): this {
+    if (entries.length) this.#cached = undefined;
     for (const entry of entries) {
       const problem = this.#entryProblem(entry, this.#entries, this.#commands);
       if (problem) throw new Error(problem);
@@ -218,6 +220,7 @@ export class EntryCatalog {
    * group's descriptors actually changed. Returns true when descriptors changed.
    */
   commitGroupReplacement(prepared: PreparedGroupReplacement): boolean {
+    this.#cached = undefined;
     const previous = this.#groups.get(prepared.group) ?? [];
     for (const name of previous) {
       const entry = this.#entries.get(name);
@@ -325,6 +328,7 @@ export class EntryCatalog {
       if (!newlyRolledBack) break;
     }
 
+    this.#cached = undefined;
     for (const group of affectedGroups) {
       for (const name of this.#groups.get(group) ?? []) {
         const entry = this.#entries.get(name);
@@ -351,10 +355,18 @@ export class EntryCatalog {
   }
 
   document(): Catalog {
+    if (this.#cached) return this.#cached.doc;
     const entries = [...this.#entries.values()]
       .map((entry) => entry.descriptor)
       .sort((a, b) => a.command.join(" ").localeCompare(b.command.join(" ")));
-    return { protocolVersion: PROTOCOL_VERSION, engineVersion: this.engineVersion, entries };
+    this.#cached = { doc: { protocolVersion: PROTOCOL_VERSION, engineVersion: this.engineVersion, entries } };
+    return this.#cached.doc;
+  }
+
+  json(): string {
+    const doc = this.document();
+    const cached = this.#cached!;
+    return (cached.json ??= JSON.stringify(doc));
   }
 
   /** Checks input against the entry's schema, reporting every problem at once. */
