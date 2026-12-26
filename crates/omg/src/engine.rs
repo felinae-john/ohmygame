@@ -202,9 +202,20 @@ fn read_endpoint(home: &Path) -> Option<Endpoint> {
     serde_json::from_str::<Endpoint>(&text).ok().filter(|endpoint| endpoint.protocol_version == PROTOCOL_VERSION)
 }
 
-pub fn healthy(endpoint: &Endpoint) -> bool {
-    let agent = ureq::AgentBuilder::new().timeout(Duration::from_millis(800)).build();
+fn health_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new().timeout(Duration::from_millis(800)).build()
+}
+
+fn healthy_with(agent: &ureq::Agent, endpoint: &Endpoint) -> bool {
     agent.get(&format!("{}/v1/health", endpoint.url)).call().map(|response| response.status() == 200).unwrap_or(false)
+}
+
+fn is_known_dead(dead_endpoint: &Option<(String, String)>, endpoint: &Endpoint) -> bool {
+    dead_endpoint.as_ref().is_some_and(|(url, token)| *url == endpoint.url && *token == endpoint.token)
+}
+
+pub fn healthy(endpoint: &Endpoint) -> bool {
+    healthy_with(&health_agent(), endpoint)
 }
 
 /// The running engine's endpoint, starting the engine first when `start` is set.
@@ -213,10 +224,13 @@ pub fn connect(home: &Path, start: bool) -> Result<Endpoint, CliError> {
 }
 
 fn connect_with(home: &Path, start: bool, timeout: Duration, mut start_engine: impl FnMut() -> Result<Child, CliError>) -> Result<Endpoint, CliError> {
+    let agent = health_agent();
+    let mut dead_endpoint: Option<(String, String)> = None;
     if let Some(endpoint) = read_endpoint(home) {
-        if healthy(&endpoint) {
+        if healthy_with(&agent, &endpoint) {
             return Ok(endpoint);
         }
+        dead_endpoint = Some((endpoint.url, endpoint.token));
     }
     if !start {
         return Err(CliError::new(Exit::Unavailable, "The engine is not running.").next("omg status"));
@@ -233,14 +247,18 @@ fn connect_with(home: &Path, start: bool, timeout: Duration, mut start_engine: i
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if let Some(endpoint) = read_endpoint(home) {
-            if healthy(&endpoint) {
+            // The endpoint that already failed before the start is stale until endpoint.json changes: probing it
+            // again would block every poll for the health timeout while the new engine starts.
+            if !is_known_dead(&dead_endpoint, &endpoint) && healthy_with(&agent, &endpoint) {
                 return Ok(endpoint);
             }
         }
         if let Some(active) = child.as_mut() {
             if let Ok(Some(status)) = active.try_wait() {
                 if let Some(endpoint) = read_endpoint(home) {
-                    if healthy(&endpoint) {
+                    // Exit code 3 = a peer starter won the lock: probe again even a known-dead endpoint in case
+                    // that engine just finished becoming healthy.
+                    if (status.code() == Some(3) || !is_known_dead(&dead_endpoint, &endpoint)) && healthy_with(&agent, &endpoint) {
                         return Ok(endpoint);
                     }
                 }
@@ -717,6 +735,82 @@ mod tests {
         let _ = cleaner.join();
         let _ = server.join();
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn connect_skips_known_dead_endpoint_during_cold_start_polling() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let home = temp_home("stale-endpoint");
+
+        // The stale endpoint left by a stopped engine rejects health checks.
+        let stale_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let stale_port = stale_listener.local_addr().unwrap().port();
+        stale_listener.set_nonblocking(true).unwrap();
+        let stale_probes = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stale_probes_server = Arc::clone(&stale_probes);
+        let stop_server = Arc::clone(&stop);
+        let stale_server = std::thread::spawn(move || {
+            while !stop_server.load(Ordering::Relaxed) {
+                match stale_listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stale_probes_server.fetch_add(1, Ordering::SeqCst);
+                        let mut buf = [0u8; 512];
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+
+        let stale_endpoint = format!(
+            r#"{{"protocolVersion":{PROTOCOL_VERSION},"url":"http://127.0.0.1:{stale_port}","token":"stale-token","pid":1,"startedAt":"2026-01-01T00:00:00Z"}}"#
+        );
+        fs::write(home.join(ENDPOINT_FILE), stale_endpoint).unwrap();
+
+        let fresh_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fresh_port = fresh_listener.local_addr().unwrap().port();
+        let fresh_server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = fresh_listener.accept() {
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+            }
+        });
+
+        let endpoint_file = home.join(ENDPOINT_FILE);
+        let counted_probes = Arc::clone(&stale_probes);
+        let result = connect_with(&home, true, Duration::from_secs(5), || {
+            // The initial check before starting the engine already probed the stale endpoint once. Wait long
+            // enough for a poll to probe it again unless the stale snapshot is skipped, then publish the
+            // cold-started engine's endpoint.
+            let counted_probes = Arc::clone(&counted_probes);
+            let endpoint_file = endpoint_file.clone();
+            std::thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_millis(300);
+                while counted_probes.load(Ordering::SeqCst) == 1 && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let endpoint = format!(
+                    r#"{{"protocolVersion":{PROTOCOL_VERSION},"url":"http://127.0.0.1:{fresh_port}","token":"fresh-token","pid":2,"startedAt":"2026-01-01T00:00:00Z"}}"#
+                );
+                fs::write(&endpoint_file, endpoint).unwrap();
+            });
+            Ok(stay_alive_child())
+        });
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = stale_server.join();
+        let probes = stale_probes.load(Ordering::SeqCst);
+        let _ = fs::remove_dir_all(&home);
+
+        let endpoint = result.expect("expected connect_with to connect to the cold-started engine");
+        let _ = fresh_server.join();
+        assert_eq!(endpoint.url, format!("http://127.0.0.1:{fresh_port}"));
+        assert_eq!(probes, 1, "stale endpoint was probed {probes} times during cold-start polling");
     }
 
     #[test]
