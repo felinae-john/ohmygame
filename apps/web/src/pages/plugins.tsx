@@ -52,6 +52,7 @@ import { startFromTemplate, startProject } from "./new-game.tsx";
 import { PluginLogsDialog, PluginSkillDialog, PluginSourcesDialog, runPluginUpdate, UninstallPluginDialog } from "./plugin-dialogs.tsx";
 import { ProviderCard } from "./providers.tsx";
 import { EditableRow, Group, Row } from "./settings-shared.tsx";
+import { useCoalescedLoader } from "./use-coalesced-loader.ts";
 import { createPortal } from "react-dom";
 import { Alert, Button, Dialog, DropdownMenu, Empty, Field, IconButton, Input, Loading, SearchInput, SegmentedControl, Skeleton, Switch, Tabs, Tooltip, useConfirm, useModal } from "../ui/index.ts";
 
@@ -636,31 +637,34 @@ export function Plugins({ selected }: { selected?: string }) {
     }
   }, [load]);
 
+  // Coalesces bursts of `plugin.changed` / `process.changed` events into at most one refresh in flight plus one trailing refresh.
+  const refreshList = useCallback(async (active: () => boolean) => {
+    const seq = ++listSeq.current;
+    try {
+      const [listed, catalog] = await Promise.all([engine.run("plugin_list", { all: true }), engine.catalog()]);
+      if (!active() || listSeq.current !== seq) return;
+      const data = listed.data as { plugins: Installed[]; available?: Available[] };
+      latestListRef.current = data;
+      setEntries(keep("plugins:entries", new Map((catalog.entries as Entry[]).map((entry) => [entry.name, entry]))));
+      const names = new Set(data.plugins.map((plugin) => plugin.name));
+      const marketPlugins = latestMarketRef.current;
+      const indexed = marketPlugins.filter((plugin) => !names.has(plugin.name)).map(fromIndex);
+      setPlugins(keep("plugins", withOfficialAlternatives(data.plugins, marketPlugins)));
+      setAvailable(keep("plugins:available", [...(data.available ?? []), ...indexed]));
+      setFailed(undefined);
+    } catch (cause) {
+      if (active() && listSeq.current === seq) setFailed(failure(cause));
+    }
+  }, []);
+  const scheduleRefresh = useCoalescedLoader(refreshList);
+
   useEffect(() => void load(), [load]);
   useEffect(
     () =>
       onNewEvents((event) => {
-        if (event.type === "plugin.changed" || (event.type === "plugin.event" && (event.data as { event?: string })?.event === "process.changed")) {
-          const seq = ++listSeq.current;
-          void Promise.all([engine.run("plugin_list", { all: true }), engine.catalog()])
-            .then(([listed, catalog]) => {
-              if (listSeq.current !== seq) return;
-              const data = listed.data as { plugins: Installed[]; available?: Available[] };
-              latestListRef.current = data;
-              setEntries(keep("plugins:entries", new Map((catalog.entries as Entry[]).map((entry) => [entry.name, entry]))));
-              const names = new Set(data.plugins.map((plugin) => plugin.name));
-              const marketPlugins = latestMarketRef.current;
-              const indexed = marketPlugins.filter((plugin) => !names.has(plugin.name)).map(fromIndex);
-              setPlugins(keep("plugins", withOfficialAlternatives(data.plugins, marketPlugins)));
-              setAvailable(keep("plugins:available", [...(data.available ?? []), ...indexed]));
-              setFailed(undefined);
-            })
-            .catch((cause) => {
-              if (listSeq.current === seq) setFailed(failure(cause));
-            });
-        }
+        if (event.type === "plugin.changed" || (event.type === "plugin.event" && (event.data as { event?: string })?.event === "process.changed")) scheduleRefresh();
       }),
-    [],
+    [scheduleRefresh],
   );
 
   // Deep link `/plugins/<name>` selects the plugin directly inside Installed's 2-pane split.
@@ -1772,6 +1776,8 @@ export function PluginProcessesSection({ plugin, local }: { plugin: string; loca
     }
   }, [local, plugin]);
 
+  const scheduleLoad = useCoalescedLoader(load);
+
   useEffect(() => {
     void load();
   }, [load]);
@@ -1779,13 +1785,13 @@ export function PluginProcessesSection({ plugin, local }: { plugin: string; loca
   useEffect(() => {
     if (!local) return;
     return onNewEvents((event) => {
-      if (event.type === "plugin.changed") void load();
+      if (event.type === "plugin.changed") scheduleLoad();
       else if (event.type === "plugin.event") {
         const data = event.data as { event?: string; plugin?: string };
-        if (data.event === "process.changed" && (!data.plugin || data.plugin === plugin)) void load();
+        if (data.event === "process.changed" && (!data.plugin || data.plugin === plugin)) scheduleLoad();
       }
     });
-  }, [load, local, plugin]);
+  }, [local, plugin, scheduleLoad]);
 
   if (!local || !rows.length) return null;
 

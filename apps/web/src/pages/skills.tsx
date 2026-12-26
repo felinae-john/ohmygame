@@ -35,6 +35,7 @@ import {
 } from "./skill-discover.tsx";
 import { SkillPublish } from "./skill-publish.tsx";
 import { TryProject } from "./plugins.tsx";
+import { useCoalescedLoader } from "./use-coalesced-loader.ts";
 
 type Scope = "builtin" | "plugin" | "global" | "project";
 
@@ -265,6 +266,7 @@ export function Skills() {
       setRefreshing(false);
     }
   }, [load, loadMarket]);
+  const scheduleLoad = useCoalescedLoader(load);
   useEffect(() => {
     void load();
     void loadMarket();
@@ -272,9 +274,9 @@ export function Skills() {
   useEffect(
     () =>
       onNewEvents((event) => {
-        if (event.type === "skills.changed") void load();
+        if (event.type === "skills.changed") scheduleLoad();
       }),
-    [load],
+    [scheduleLoad],
   );
   useEffect(() => {
     const requested = skillTabFromQuery();

@@ -4,6 +4,7 @@
 import { useEffect, useState } from "react";
 import { engine, onNewEvents, onResync } from "./engine.ts";
 import { onLanguage, type Words, wordsIn } from "./i18n.ts";
+import { createCoalescedLoader } from "./pages/project-refresh.ts";
 import { PluginTile } from "./plugin-tile.tsx";
 
 export type PagePlace = "sidebar" | "settings" | "project" | "home";
@@ -68,22 +69,25 @@ export async function refreshPluginPages(): Promise<void> {
   show();
 }
 
+/** Coalesces bursts of `catalog.changed` / `plugin.changed` events into at most one refresh in flight plus one trailing refresh. */
+const coalescedRefresh = createCoalescedLoader(() => refreshPluginPages());
+
 /** The installed plugins' pages for `place`; undefined until they are listed. */
 export function usePluginPages(place: PagePlace): PluginPageInfo[] | undefined {
   const [all, setAll] = useState(pages);
   useEffect(() => {
     listeners.add(setAll);
     if (!pages) {
-      initialRefresh ??= refreshPluginPages().finally(() => {
+      initialRefresh ??= coalescedRefresh.trigger().finally(() => {
         initialRefresh = undefined;
       });
     } else setAll(pages);
     if (!watching) {
       watching = true;
       onNewEvents((event) => {
-        if (event.type === "catalog.changed" || event.type === "plugin.changed") void refreshPluginPages();
+        if (event.type === "catalog.changed" || event.type === "plugin.changed") void coalescedRefresh.trigger();
       });
-      onResync(() => void refreshPluginPages());
+      onResync(() => void coalescedRefresh.trigger());
       onLanguage(show);
     }
     return () => void listeners.delete(setAll);

@@ -148,7 +148,8 @@ function ensureChatCacheWatcher(): void {
   if (watchingChats) return;
   watchingChats = true;
   onNewEvents((event) => {
-    if (event.type !== "chat.changed" && event.type !== "chat.status" && event.type !== "chat.item") return;
+    // Only structural changes and status affect the chat list; per-item `chat.item` events fire throughout a turn.
+    if (event.type !== "chat.changed" && event.type !== "chat.status") return;
     const project = (event.data as { project?: string }).project;
     if (!project) return;
     const relevant = chatCache.has(project) || loadingChats.has(project);

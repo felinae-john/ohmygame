@@ -9,6 +9,7 @@ import { Search, Star, StarBold } from "../icons.ts";
 import { within } from "../paths.ts";
 import { Alert, Button, Empty, Loading, useConfirm, useToast } from "../ui/index.ts";
 import { PluginTile } from "../plugin-tile.tsx";
+import { useCoalescedLoader } from "./use-coalesced-loader.ts";
 
 interface ListedPlugin {
   name: string;
@@ -67,6 +68,7 @@ export function useProjectPlugins(root: string, active = true) {
       // Keep last known state on transient failures.
     }
   }, [root, active]);
+  const scheduleLoad = useCoalescedLoader(load);
 
   useEffect(() => {
     void load();
@@ -75,15 +77,15 @@ export function useProjectPlugins(root: string, active = true) {
   useEffect(() => {
     if (!active) return;
     const stopEvents = onNewEvents((event) => {
-      if (event.type === "plugin.changed") void load();
-      if (event.type === "project.plugins" && (event.data as { project?: string }).project === root) void load();
+      if (event.type === "plugin.changed") scheduleLoad();
+      if (event.type === "project.plugins" && (event.data as { project?: string }).project === root) scheduleLoad();
     });
-    const stopResync = onResync(() => void load());
+    const stopResync = onResync(() => scheduleLoad());
     return () => {
       stopEvents();
       stopResync();
     };
-  }, [root, active, load]);
+  }, [root, active, scheduleLoad]);
 
   const toggleStar = useCallback(
     async (name: string, nextStarred: boolean) => {
@@ -153,6 +155,7 @@ export function useProjectPluginsPanel(project: Project, onClose: () => void, ac
       if (loadSeq.current === seq) setFailed(failure(cause));
     }
   }, [project.root, active]);
+  const scheduleLoad = useCoalescedLoader(load);
 
   useEffect(() => {
     void load();
@@ -161,10 +164,10 @@ export function useProjectPluginsPanel(project: Project, onClose: () => void, ac
   useEffect(() => {
     if (!active) return;
     return onNewEvents((event) => {
-      if (event.type === "plugin.changed") void load();
-      if (event.type === "project.plugins" && (event.data as { project?: string }).project === project.root) void load();
+      if (event.type === "plugin.changed") scheduleLoad();
+      if (event.type === "project.plugins" && (event.data as { project?: string }).project === project.root) scheduleLoad();
     });
-  }, [project.root, active, load]);
+  }, [project.root, active, scheduleLoad]);
 
   const toggle = async (name: string, nextStarred: boolean) => {
     setPending(name);
