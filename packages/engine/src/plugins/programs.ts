@@ -113,6 +113,20 @@ export function findPrograms(
   platform: NodeJS.Platform = process.platform,
   options: FindProgramOptions = {},
 ): string[] {
+  const seen = new Set<string>();
+  const found: string[] = [];
+  for (const file of programCandidates(program, data, env, platform, options)) {
+    if (!file) continue;
+    const key = platform === "win32" ? file.toLowerCase() : file;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    found.push(file);
+  }
+  return found;
+}
+
+function* programCandidates(program: ResolvedProgram, data: string | undefined, env: NodeJS.ProcessEnv, platform: NodeJS.Platform, options: FindProgramOptions) {
+  if (program.pointed) yield programAt(program.pointed, env, platform);
   const useLive = env === process.env && platform === process.platform;
   if (useLive && platform === "win32") void refreshUserPath();
   const drives =
@@ -123,24 +137,14 @@ export function findPrograms(
         : [(envValue(env, "SystemDrive", "win32") ?? "C:").slice(0, 2)]
       : []);
   const homeDir = (platform === "win32" ? envValue(env, "USERPROFILE", platform) : env.HOME) || os.homedir();
-  const seen = new Set<string>();
-  const found: string[] = [];
-  const add = (file: string | undefined) => {
-    if (!file) return;
-    const key = platform === "win32" ? file.toLowerCase() : file;
-    if (seen.has(key)) return;
-    seen.add(key);
-    found.push(file);
-  };
-  if (program.pointed) add(programAt(program.pointed, env, platform));
   for (const place of program.find) {
     if (place === NODE) {
-      add(process.execPath);
+      yield process.execPath;
       continue;
     }
     if (place.startsWith(DATA)) {
       const file = data && programAt(path.join(data, place.slice(DATA.length)), env, platform);
-      if (file && isInsidePath(data, file)) add(file);
+      if (file && isInsidePath(data, file)) yield file;
       continue;
     }
     if (platform !== "win32" && WINDOWS_EXT.test(place)) continue;
@@ -162,15 +166,15 @@ export function findPrograms(
           }
           for (const name of entries.filter((entry) => match.test(entry) && !entry.startsWith(".")).sort(newestFirst)) {
             const candidate = path.join(dir, name);
-            if (runnable(candidate, env, platform)) add(candidate);
+            if (runnable(candidate, env, platform)) yield candidate;
           }
         }
         continue;
       }
-      add(onPath(place, env, { accept: (file) => runnable(file, env, platform), platform }));
+      yield onPath(place, env, { accept: (file) => runnable(file, env, platform), platform });
       if (platform === "win32" && (options.appPaths || useLive)) {
         const registered = windowsAppPath(place, options.appPaths);
-        if (registered) add(programAt(registered, env, platform));
+        if (registered) yield programAt(registered, env, platform);
       }
       continue;
     }
@@ -186,12 +190,11 @@ export function findPrograms(
       const patterns = platform === "win32" && /^c:[\\/]/i.test(place) ? expandWindowsDrives(file, drives) : [file];
       for (const pattern of patterns) {
         for (const candidate of pattern.includes("*") ? expand(pattern, platform) : [pattern]) {
-          add(programAt(candidate, env, platform));
+          yield programAt(candidate, env, platform);
         }
       }
     }
   }
-  return found;
 }
 
 /** A plugin's program as its manifest says, with the place the person pointed to (`plugin_program`) looked at first. */
@@ -208,7 +211,10 @@ export function findProgram(
   platform: NodeJS.Platform = process.platform,
   options: FindProgramOptions = {},
 ): string | undefined {
-  return findPrograms(program, data, env, platform, options)[0];
+  for (const file of programCandidates(program, data, env, platform, options)) {
+    if (file) return file;
+  }
+  return undefined;
 }
 
 /**
