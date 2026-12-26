@@ -90,12 +90,43 @@ async function repository(root: string): Promise<{ head?: string } | undefined> 
   }
 }
 
+/** Signature of `.git` for a repository root already confirmed valid; a changed marker re-runs `git rev-parse`. */
+const repoChecks = new Map<string, string>();
+
+/** `isRepositoryRoot` without a `git rev-parse` spawn once the repository root is known (and `.git` hasn't changed). */
+async function repositoryRoot(root: string): Promise<boolean> {
+  const resolved = path.resolve(root);
+  const marker = path.join(resolved, ".git");
+  const info = await lstat(marker, { bigint: true }).catch(() => undefined);
+  if (!info) {
+    repoChecks.delete(resolved);
+    return false;
+  }
+  // A symlinked `.git` can point anywhere; never cache its target's status by the link's signature.
+  if (info.isSymbolicLink()) {
+    repoChecks.delete(resolved);
+    return isRepositoryRoot(resolved).catch(() => false);
+  }
+  const head = info.isDirectory() ? await lstat(path.join(marker, "HEAD"), { bigint: true }).catch(() => undefined) : undefined;
+  const signature = `${info.isFile() ? `${info.size}:${info.mtimeNs}:${info.ctimeNs}:${info.ino}` : "dir"}:${head ? `${head.size}:${head.mtimeNs}:${head.ino}` : "-"}`;
+  if (repoChecks.get(resolved) === signature) return true;
+  let valid = false;
+  try {
+    valid = await isRepositoryRoot(resolved);
+  } catch {
+    // Transient failures are not cached so the next call can retry.
+  }
+  if (valid) repoChecks.set(resolved, signature);
+  else repoChecks.delete(resolved);
+  return valid;
+}
+
 /**
  * Untracked files and whole directories ignored by Git in `root` (`.gitignore`, `.git/info/exclude`, global excludes),
  * with forward slashes and no trailing slash, for pruning checkpoint snapshots; undefined outside a Git repository.
  */
 export async function gitIgnored(root: string): Promise<ReadonlySet<string> | undefined> {
-  if (!(await isRepositoryRoot(root).catch(() => false))) return undefined;
+  if (!(await repositoryRoot(root))) return undefined;
   const out = await git(root, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]).catch(() => undefined);
   if (!out) return undefined;
   const ignored = new Set<string>();

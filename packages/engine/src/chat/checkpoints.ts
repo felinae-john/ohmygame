@@ -8,6 +8,7 @@
 // store of about 4,000 lines for this; this is the part people use.
 import { randomBytes } from "node:crypto";
 import { execFile } from "node:child_process";
+import type { BigIntStats } from "node:fs";
 import { copyFile, lstat, mkdir, readdir, readFile, rm, rmdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { EngineError } from "../core/errors.ts";
@@ -90,6 +91,13 @@ const MAX_KNOWN_HASHES = 20_000;
 const persistedIndexes = new Map<string, PersistedIndex>();
 /** In-flight hash-index loads by resolved project root, so concurrent snapshots share one read. */
 const indexLoads = new Map<string, Promise<void>>();
+/** Object SHAs already confirmed to exist under each project's checkpoint store, so unchanged files skip a per-snapshot lstat. */
+interface KnownObjects {
+  /** Inode of the project's `objects` folder when its SHAs were confirmed; a missing or replaced folder clears them. */
+  ino?: bigint;
+  shas: Set<string>;
+}
+const knownObjects = new Map<string, KnownObjects>();
 /** Per-object-path lock serializing concurrent object writes across snapshots. */
 const withObjectWrite = keyedLock();
 /** Per-project lock serializing hash-index persistence and cleanup. */
@@ -99,6 +107,11 @@ const projectKey = (root: string) => path.resolve(root);
 const folder = (root: string) => path.join(root, CHECKPOINTS_FOLDER);
 const hashIndexFile = (root: string) => path.join(folder(root), HASH_INDEX_FILE);
 const objectFile = (root: string, sha: string) => path.join(folder(root), "objects", sha.slice(0, 2), sha.slice(2));
+
+/** Drops a SHA from the known-objects cache when its file is found missing (removed outside this process). */
+function forgetKnownObject(root: string, sha: string): void {
+  knownObjects.get(projectKey(root))?.shas.delete(sha);
+}
 
 type StatSig = { size: number | bigint; mtimeNs: bigint; ctimeNs: bigint; ino: bigint };
 
@@ -181,6 +194,9 @@ export function forgetProjectHashes(root: string): void {
   }
   for (const key of indexLoads.keys()) {
     if (key === resolved || key.startsWith(prefix)) indexLoads.delete(key);
+  }
+  for (const key of knownObjects.keys()) {
+    if (key === resolved || key.startsWith(prefix)) knownObjects.delete(key);
   }
 }
 
@@ -291,9 +307,10 @@ async function hashWithStat(
   root: string,
   relative: string,
   maxBytes?: number,
+  supplied?: BigIntStats,
 ): Promise<{ sha: string; size: number; settled?: HashEntry; unsettled?: { mtimeNs: bigint; ctimeNs: bigint } } | undefined> {
   const file = path.join(projectKey(root), relative);
-  const info = await lstat(file, { bigint: true }).catch(() => undefined);
+  const info = supplied ?? (await lstat(file, { bigint: true }).catch(() => undefined));
   if (!info?.isFile() || (maxBytes !== undefined && info.size > BigInt(maxBytes))) {
     known.delete(file);
     return undefined;
@@ -371,16 +388,19 @@ async function keep(file: string, source: string, size: number): Promise<boolean
 }
 
 /** The pictures and files sent with chats' messages (`.ohmygame/chats/<id>/files/`), not the chats' records. */
-async function chatFiles(root: string): Promise<ProjectFile[]> {
+async function chatFiles(root: string, stats?: Map<string, BigIntStats>): Promise<ProjectFile[]> {
   const chats = await readdir(path.join(root, CHATS_FOLDER), { withFileTypes: true }).catch(() => []);
-  const lists = await Promise.all(chats.filter((entry) => entry.isDirectory()).map((entry) => filesUnder(root, [...CHATS_FOLDER.split(path.sep), entry.name, "files"].join("/"))));
+  const lists = await Promise.all(chats.filter((entry) => entry.isDirectory()).map((entry) => filesUnder(root, [...CHATS_FOLDER.split(path.sep), entry.name, "files"].join("/"), stats)));
   return lists.flat();
 }
 
 /** The asset registry, when the project has one. */
-async function assetsRecord(root: string): Promise<ProjectFile[]> {
-  const info = await lstat(path.join(root, ASSETS_FILE)).catch(() => undefined);
-  return info?.isFile() ? [{ path: ASSETS_FILE.split(path.sep).join("/"), size: info.size, modifiedAt: info.mtime.toISOString() }] : [];
+async function assetsRecord(root: string, stats?: Map<string, BigIntStats>): Promise<ProjectFile[]> {
+  const info = await lstat(path.join(root, ASSETS_FILE), { bigint: true }).catch(() => undefined);
+  if (!info?.isFile()) return [];
+  const relative = ASSETS_FILE.split(path.sep).join("/");
+  stats?.set(relative, info);
+  return [{ path: relative, size: Number(info.size), modifiedAt: new Date(Number(info.mtimeMs)).toISOString() }];
 }
 
 /**
@@ -390,16 +410,19 @@ async function assetsRecord(root: string): Promise<ProjectFile[]> {
  */
 export async function snapshot(root: string, ignore?: ReadonlySet<string>): Promise<SnapshotResult> {
   const resolved = projectKey(root);
-  const skipped = await gitIgnored(resolved);
-  // Every file, not the first MAX_FILES a list shows: a change past them would have no undo.
-  const [, project, canvas, media, assets, chats] = await Promise.all([
+  const stats = new Map<string, BigIntStats>();
+  // Git ignore discovery and the objects-folder stat run alongside the engine-folder walks; project files wait for ignore discovery.
+  const [, canvas, media, assets, chats, skipPaths, objectsStat] = await Promise.all([
     ensureHashIndexLoaded(resolved),
-    projectFiles(resolved, Infinity, skipped ? { skipPaths: skipped } : undefined),
-    filesUnder(resolved, CANVAS_FOLDER.split(path.sep).join("/")),
-    filesUnder(resolved, MEDIA_FOLDER),
-    assetsRecord(resolved),
-    chatFiles(resolved),
+    filesUnder(resolved, CANVAS_FOLDER.split(path.sep).join("/"), stats),
+    filesUnder(resolved, MEDIA_FOLDER, stats),
+    assetsRecord(resolved, stats),
+    chatFiles(resolved, stats),
+    gitIgnored(resolved),
+    lstat(path.join(folder(resolved), "objects"), { bigint: true }).catch(() => undefined),
   ]);
+  // Every file, not the first MAX_FILES a list shows: a change past them would have no undo.
+  const project = await projectFiles(resolved, Infinity, skipPaths ? { skipPaths, stats } : { stats });
   const baseRevision = persistedIndexes.get(resolved)?.revision ?? 0;
   const files = [...project.files, ...canvas, ...media, ...assets, ...chats];
   const eligible = files.filter((file) => !ignore?.has(file.path) && file.size <= MAX_FILE_BYTES);
@@ -408,11 +431,25 @@ export async function snapshot(root: string, ignore?: ReadonlySet<string>): Prom
   const unsettled = new Map<string, { mtimeNs: bigint; ctimeNs: bigint }>();
   const missing = new Map<string, { source: string; size: number }>();
   const objectChecks = new Map<string, Promise<boolean>>();
+  const objectsFolder = objectsStat?.isDirectory() ? objectsStat : undefined;
+  let known = knownObjects.get(resolved);
+  if (!known || !objectsFolder || known.ino !== objectsFolder.ino) {
+    known = { ...(objectsFolder ? { ino: objectsFolder.ino } : {}), shas: new Set() };
+    knownObjects.set(resolved, known);
+  }
+  const objects = known.shas;
+  const rememberObject = (sha: string) => {
+    if (objects.size < MAX_KNOWN_HASHES) objects.add(sha);
+  };
   const hasObject = (sha: string): Promise<boolean> => {
+    if (objects.has(sha)) return Promise.resolve(true);
     let check = objectChecks.get(sha);
     if (!check) {
       check = lstat(objectFile(resolved, sha)).then(
-        (info) => info.isFile(),
+        (info) => {
+          if (info.isFile()) rememberObject(sha);
+          return info.isFile();
+        },
         () => false,
       );
       objectChecks.set(sha, check);
@@ -420,7 +457,7 @@ export async function snapshot(root: string, ignore?: ReadonlySet<string>): Prom
     return check;
   };
   await mapConcurrent(eligible, SCANNING_AT_ONCE, async (file) => {
-    const hashed = await hashWithStat(resolved, file.path, MAX_FILE_BYTES).catch(() => undefined);
+    const hashed = await hashWithStat(resolved, file.path, MAX_FILE_BYTES, stats.get(file.path)).catch(() => undefined);
     if (!hashed) return;
     result[file.path] = hashed.sha;
     if (hashed.settled) settled.set(file.path, hashed.settled);
@@ -432,6 +469,7 @@ export async function snapshot(root: string, ignore?: ReadonlySet<string>): Prom
   let created = 0;
   await mapConcurrent([...missing], KEEPING_AT_ONCE, async ([sha, item]) => {
     if (await keep(objectFile(resolved, sha), item.source, item.size)) created++;
+    rememberObject(sha);
   });
   await saveHashIndex(resolved, settled, unsettled, baseRevision, ignore).catch(() => {});
   return { files: result, created };
@@ -525,7 +563,10 @@ export async function checkpointObject(root: string, id: string, file: string, s
   const sha = stored?.[side]?.[file];
   if (!sha || !/^[0-9a-f]{64}$/.test(sha)) return undefined;
   const target = objectFile(root, sha);
-  const info = await lstat(target).catch(() => undefined);
+  const info = await lstat(target).catch((error) => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") forgetKnownObject(root, sha);
+    return undefined;
+  });
   return info?.isFile() ? { file: target, size: info.size } : undefined;
 }
 
@@ -550,17 +591,19 @@ async function sizeOf(file: string): Promise<number> {
   return (await lstat(file).catch(() => undefined))?.size ?? 0;
 }
 
-/** Every content kept, with its size. */
-async function keptObjects(root: string): Promise<Map<string, number>> {
+/** Every content kept, with its size when asked. */
+async function keptObjects(root: string, sizes = true): Promise<Map<string, number>> {
   const objects = path.join(folder(root), "objects");
-  const sizes = new Map<string, number>();
+  const found: string[] = [];
   for (const prefix of await readdir(objects).catch(() => [] as string[]))
-    for (const rest of await readdir(path.join(objects, prefix)).catch(() => [] as string[])) sizes.set(prefix + rest, await sizeOf(path.join(objects, prefix, rest)));
-  return sizes;
+    for (const rest of await readdir(path.join(objects, prefix)).catch(() => [] as string[])) found.push(prefix + rest);
+  if (!sizes) return new Map(found.map((sha) => [sha, 0]));
+  const measured = await mapConcurrent(found, KEEPING_AT_ONCE, async (sha) => sizeOf(objectFile(root, sha)));
+  return new Map(found.map((sha, index) => [sha, measured[index]!]));
 }
 
 /** What clearing the turns from before `before` would take: those turns, and the contents only they refer to. */
-async function plan(root: string, before: number) {
+async function plan(root: string, before: number, sizes = true) {
   const names = (await readdir(folder(root)).catch(() => [] as string[])).filter((name) => /^[a-z0-9]+\.json$/.test(name)).sort();
   // Stream through manifests with bounded concurrency and aggregate reachable object hashes directly into one Set,
   // avoiding loading every manifest and per-turn hash Set into memory simultaneously.
@@ -571,7 +614,7 @@ async function plan(root: string, before: number) {
     const file = path.join(folder(root), name);
     const [stored, bytes] = await Promise.all([
       readFile(file, "utf8").then((text) => JSON.parse(text) as Stored, () => undefined),
-      sizeOf(file),
+      sizes ? sizeOf(file) : Promise.resolve(0),
     ]);
     const made = Date.parse(stored?.createdAt ?? "") || parseInt(id.slice(0, -6), 36);
     const current = stored?.version === VERSION;
@@ -583,7 +626,7 @@ async function plan(root: string, before: number) {
     }
     return { id, createdAt: made, bytes, current };
   });
-  const objects = await keptObjects(root);
+  const objects = await keptObjects(root, sizes);
   // A turn kept by another version, whose contents can't be told, keeps them all: nothing it may need goes.
   const going = turns.filter((turn) => turn.current && turn.createdAt < before);
   const freed = unreadable ? [] : [...objects.keys()].filter((sha) => !used.has(sha));
@@ -601,7 +644,9 @@ export async function history(root: string, before?: number): Promise<History> {
 /** Deletes object files for `shas` and removes any two-hex prefix buckets left empty. */
 async function removeObjects(root: string, shas: Iterable<string>): Promise<void> {
   const prefixes = new Set<string>();
+  const known = knownObjects.get(projectKey(root))?.shas;
   for (const sha of shas) {
+    known?.delete(sha);
     await rm(objectFile(root, sha), { force: true });
     prefixes.add(sha.slice(0, 2));
   }
@@ -614,7 +659,7 @@ async function removeObjects(root: string, shas: Iterable<string>): Promise<void
  * `keepShas`) references. Honors unreadable checkpoints from other versions through `plan(root, 0)`.
  */
 export async function pruneUnreferencedObjects(root: string, keepShas?: ReadonlySet<string>): Promise<{ removed: number; keptInFlight: number }> {
-  const { freed } = await plan(root, 0);
+  const { freed } = await plan(root, 0, false);
   const removable: string[] = [];
   let keptInFlight = 0;
   for (const sha of freed) {
@@ -688,7 +733,14 @@ export async function applyCheckpoint(root: string, id: string, direction: "undo
       continue;
     }
     if (step.target === undefined) await rm(file, { force: true });
-    else await writeAtomic(file, await readFile(objectFile(root, step.target)));
+    else {
+      const sha = step.target;
+      const content = await readFile(objectFile(root, sha)).catch((error) => {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") forgetKnownObject(root, sha);
+        throw error;
+      });
+      await writeAtomic(file, content);
+    }
     known.delete(path.join(projectKey(root), step.path));
     changed.push(step.path);
   }
@@ -756,8 +808,22 @@ export async function checkpointDiff(root: string, id: string, only?: { path: st
     changes = diff(stored.before, stored.after).filter((change) => !only || change.path === only.path);
   }
   if (only && !changes.length) throw new EngineError("not_found", `This turn didn't change ${only.path}.`);
-  const sizeOf = async (sha: string | undefined) => (sha ? (await lstat(objectFile(root, sha)).catch(() => undefined))?.size : undefined);
-  const read = async (sha: string | undefined) => (sha ? await readFile(objectFile(root, sha)) : undefined);
+  const sizeOf = async (sha: string | undefined) =>
+    sha
+      ? (
+          await lstat(objectFile(root, sha)).catch((error) => {
+            if ((error as NodeJS.ErrnoException).code === "ENOENT") forgetKnownObject(root, sha);
+            return undefined;
+          })
+        )?.size
+      : undefined;
+  const read = async (sha: string | undefined) =>
+    sha
+      ? await readFile(objectFile(root, sha)).catch((error) => {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") forgetKnownObject(root, sha);
+          throw error;
+        })
+      : undefined;
   const result: FileDiff[] = [];
   for (const change of changes) {
     if (change.change === "renamed") {
