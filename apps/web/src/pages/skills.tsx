@@ -34,7 +34,7 @@ import {
   useMarketReadme,
 } from "./skill-discover.tsx";
 import { SkillPublish } from "./skill-publish.tsx";
-import { TryProject } from "./plugins.tsx";
+import { TryProject } from "./plugin-shared.tsx";
 
 type Scope = "builtin" | "plugin" | "global" | "project";
 

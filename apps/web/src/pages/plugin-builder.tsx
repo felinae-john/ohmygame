@@ -13,7 +13,7 @@ import { PluginTile } from "../plugin-tile.tsx";
 import { refreshProjects } from "../shell.tsx";
 import { Alert, Avatar, Button, Checkbox, Dialog, DropdownMenu, Empty, Field, IconButton, Input, Loading, SegmentedControl, Select, Textarea, useConfirm, type MenuEntry } from "../ui/index.ts";
 import { PluginLogsDialog } from "./plugin-dialogs.tsx";
-import { AsksList, KeyField, keyNote, PluginOptions, PluginProcessesSection, TryProject, type Used, usedCommands, usesAi } from "./plugins.tsx";
+import { AsksList, KeyField, keyNote, PluginOptions, PluginProcessesSection, TryProject, type Used, usedCommands, usesAi } from "./plugin-shared.tsx";
 import { shouldReloadPluginBuilder } from "./project-refresh.ts";
 import { useCoalescedLoader } from "./use-coalesced-loader.ts";
 

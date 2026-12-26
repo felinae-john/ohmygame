@@ -9,7 +9,7 @@ import { CircleCheck, CirclePlus, FileText, FolderOpen, MoreHorizontal, Play, Pl
 import { Markdown } from "../markdown.tsx";
 import { refreshProjects, useProjects } from "../shell.tsx";
 import { Alert, Button, Dialog, DropdownMenu, Empty, Field, IconButton, Input, Loading, SegmentedControl, Select, Tabs, Textarea, useToast, type MenuEntry } from "../ui/index.ts";
-import { TryProject } from "./plugins.tsx";
+import { TryProject } from "./plugin-shared.tsx";
 import { SkillPublish } from "./skill-publish.tsx";
 import type { OpenFile } from "./project.tsx";
 import { shouldReloadSkillContent, shouldReloadSkillStudio } from "./project-refresh.ts";
