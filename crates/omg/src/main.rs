@@ -262,7 +262,11 @@ fn run_entry(out: &Output, globals: &Globals, home: &Path, entry: &Entry, rest: 
         return Ok(Exit::Ok);
     }
     let input = args::parse(entry, rest, &args::RealSource)?;
-    let endpoint = engine::connect(home, !globals.no_start)?;
+    // A published endpoint is used as is: a warm engine answers the call directly, and the retry below handles a stale one.
+    let endpoint = match engine::read_endpoint(home) {
+        Some(endpoint) => endpoint,
+        None => engine::connect(home, !globals.no_start)?,
+    };
     let mut client = Client::new(endpoint, globals.wait);
     // Windows won't rename a folder a program works in, this one included; the call still names it to the engine.
     if cfg!(windows) && entry.name == "project_rename" {
@@ -401,9 +405,165 @@ fn serve(home: &Path, rest: &[String]) -> Result<Exit, CliError> {
     }
 }
 
+/// A tiny HTTP/1.1 engine double for tests: answers each request with fixed status and body, recording request lines.
+#[cfg(test)]
+pub(crate) mod test_http {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    pub struct FakeServer {
+        pub port: u16,
+        requests: Arc<Mutex<Vec<String>>>,
+        stop: Arc<AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeServer {
+        pub fn start(respond: impl Fn(&str) -> (u16, &'static str) + Send + Sync + 'static) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            listener.set_nonblocking(true).unwrap();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (requests_thread, stop_thread) = (Arc::clone(&requests), Arc::clone(&stop));
+            let handle = std::thread::spawn(move || {
+                while !stop_thread.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let line = request_line(&mut stream);
+                            requests_thread.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(line.clone());
+                            let (status, body) = respond(&line);
+                            let reason = match status {
+                                200 => "OK",
+                                401 => "Unauthorized",
+                                _ => "Error",
+                            };
+                            let response = format!(
+                                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = stream.write_all(response.as_bytes());
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+            });
+            FakeServer { port, requests, stop, handle: Some(handle) }
+        }
+
+        pub fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+        }
+    }
+
+    impl Drop for FakeServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn request_line(stream: &mut TcpStream) -> String {
+        let mut bytes = Vec::new();
+        let mut buf = [0u8; 1024];
+        let header_end = loop {
+            if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                break Some(end + 4);
+            }
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break None,
+                Ok(count) => bytes.extend_from_slice(&buf[..count]),
+            }
+        };
+        let Some(header_end) = header_end else {
+            return String::from_utf8_lossy(&bytes).lines().next().unwrap_or("").trim_end().to_owned();
+        };
+        // Drain the body so the reply never races the request.
+        let headers = String::from_utf8_lossy(&bytes[..header_end]).into_owned();
+        let length = headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        while bytes.len() < header_end + length {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => bytes.extend_from_slice(&buf[..count]),
+            }
+        }
+        String::from_utf8_lossy(&bytes[..header_end]).lines().next().unwrap_or("").trim_end().to_owned()
+    }
+
+    pub fn endpoint_json(port: u16, token: &str) -> String {
+        format!(
+            r#"{{"protocolVersion":{},"url":"http://127.0.0.1:{port}","token":"{token}","pid":1,"startedAt":"2026-01-01T00:00:00Z"}}"#,
+            crate::protocol::PROTOCOL_VERSION
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::ENDPOINT_FILE;
+    use crate::test_http::{endpoint_json, FakeServer};
+
+    #[test]
+    fn run_entry_uses_the_published_endpoint_without_a_health_probe() {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let home = env::temp_dir().join(format!("omg-cli-warm-{stamp}"));
+        fs::create_dir_all(home.join("run")).unwrap();
+        let fresh = FakeServer::start(|line| {
+            if line.starts_with("GET /v1/health ") {
+                (200, r#"{"ok":true}"#)
+            } else {
+                (200, r#"{"ok":true,"result":{"text":"running"}}"#)
+            }
+        });
+        // Rejecting the old token publishes the restarted engine's endpoint, as a restart would.
+        let fresh_endpoint = endpoint_json(fresh.port, "new");
+        let home_for_stale = home.clone();
+        let stale = FakeServer::start(move |_| {
+            fs::write(home_for_stale.join(ENDPOINT_FILE), &fresh_endpoint).unwrap();
+            (401, r#"{"ok":false,"error":{"code":"unauthorized","message":"stale token"}}"#)
+        });
+        fs::write(home.join(ENDPOINT_FILE), endpoint_json(stale.port, "old")).unwrap();
+        let entry = Entry {
+            name: "status".to_owned(),
+            command: vec!["status".to_owned()],
+            summary: "Show status".to_owned(),
+            description: None,
+            risk: "read".to_owned(),
+            scope: "global".to_owned(),
+            positional: vec![],
+            input: serde_json::json!({ "type": "object", "properties": {} }),
+            experimental: false,
+            agents: true,
+            provides: None,
+            preview: false,
+        };
+        let globals = Globals { json: true, yes: false, wait: Duration::from_secs(1), no_start: true, help: false, version: false };
+        let out = Output::new(true);
+
+        // A stale endpoint is used once, then the retry reaches the reconnected engine.
+        assert_eq!(run_entry(&out, &globals, &home, &entry, &[]).unwrap(), Exit::Ok);
+        assert_eq!(stale.requests(), vec!["POST /v1/call/status?wait=1000 HTTP/1.1"]);
+        assert_eq!(fresh.requests(), vec!["GET /v1/health HTTP/1.1", "POST /v1/call/status?wait=1000 HTTP/1.1"]);
+
+        // A warm call goes straight to the published endpoint with no pre-flight GET /v1/health.
+        assert_eq!(run_entry(&out, &globals, &home, &entry, &[]).unwrap(), Exit::Ok);
+        assert_eq!(fresh.requests()[2..], ["POST /v1/call/status?wait=1000 HTTP/1.1"]);
+        drop((stale, fresh));
+        let _ = fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn builtin_help_exits_ok_without_running_side_effects() {

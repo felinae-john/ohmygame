@@ -16,6 +16,7 @@ pub fn chat_id() -> Option<String> {
         .filter(|chat| !chat.is_empty() && chat.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit()))
 }
 
+#[derive(Clone)]
 pub struct Client {
     endpoint: Endpoint,
     agent: ureq::Agent,

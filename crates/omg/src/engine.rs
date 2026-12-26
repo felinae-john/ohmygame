@@ -197,7 +197,7 @@ fn engine_working_dir(home: &Path) -> Option<PathBuf> {
         .find(|dir| dir.canonicalize().is_ok_and(|real| !real.starts_with(&cmp_home)))
 }
 
-fn read_endpoint(home: &Path) -> Option<Endpoint> {
+pub fn read_endpoint(home: &Path) -> Option<Endpoint> {
     let text = fs::read_to_string(home.join(ENDPOINT_FILE)).ok()?;
     serde_json::from_str::<Endpoint>(&text).ok().filter(|endpoint| endpoint.protocol_version == PROTOCOL_VERSION)
 }

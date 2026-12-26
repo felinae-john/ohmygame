@@ -44,6 +44,8 @@ struct State {
     wait: Duration,
     /// The name the client gave in `initialize`, sent with each call so Settings › MCP Server can list it.
     client: Mutex<Option<String>>,
+    /// The engine connection kept across calls so its agent and connection pool are reused.
+    client_conn: Mutex<Option<Client>>,
     catalog: Mutex<Option<Catalog>>,
     /// Observed `catalog.json` mtime when `catalog` was last fetched, so external Web UI/CLI plugin edits trigger refresh.
     catalog_mtime: Mutex<Option<SystemTime>>,
@@ -61,6 +63,7 @@ pub fn serve(home: &Path, all: bool) -> i32 {
         in_chat,
         wait,
         client: Mutex::new(None),
+        client_conn: Mutex::new(None),
         catalog: Mutex::new(None),
         catalog_mtime: Mutex::new(None),
         last_tools_fingerprint: Mutex::new(None),
@@ -295,9 +298,49 @@ fn parse_job_ids(action: &str, arguments: &Value) -> Result<(Vec<String>, bool),
     Ok((vec![id.to_owned()], false))
 }
 
+fn client_name(state: &State) -> Option<String> {
+    state.client.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+}
+
+/// A client for one call: the cached connection, or one built from the published endpoint without a health probe.
+fn mcp_client(state: &State, start: bool) -> Result<Client, String> {
+    let cached = state.client_conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    if let Some(client) = cached {
+        return Ok(client.for_mcp_client(client_name(state)));
+    }
+    let endpoint = match engine::read_endpoint(&state.home) {
+        Some(endpoint) => endpoint,
+        None => engine::connect(&state.home, start).map_err(|error| error.message)?,
+    };
+    let client = Client::new(endpoint, state.wait);
+    *state.client_conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(client.clone());
+    Ok(client.for_mcp_client(client_name(state)))
+}
+
+/// Reconnects after the cached endpoint went stale, updating the cache and `client`.
+fn refresh_client(state: &State, client: &mut Client, start: bool) -> Result<(), String> {
+    let endpoint = engine::reconnect(&state.home, start).map_err(|error| error.message)?;
+    client.set_endpoint(endpoint.clone());
+    let mut conn = state.client_conn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    match conn.as_mut() {
+        Some(cached) => cached.set_endpoint(endpoint),
+        None => *conn = Some(client.clone()),
+    }
+    Ok(())
+}
+
+/// Whether a reply may be retried safely: the engine restarted (401), the call never left, or a read lost its answer.
+fn retryable(reply: &Reply, risk: &str) -> bool {
+    match reply {
+        Reply::Answer(401, body) => body["error"]["code"] == "unauthorized",
+        Reply::NotSent(_) => true,
+        Reply::TooLarge(_) => false,
+        Reply::Lost(_) => risk == "read",
+        Reply::Answer(..) => false,
+    }
+}
+
 fn call(state: &State, name: &str, mut arguments: Value) -> (Value, bool) {
-    let named = || state.client.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
-    let connect = |start: bool| engine::connect(&state.home, start).map(|endpoint| Client::new(endpoint, state.wait).for_mcp_client(named())).map_err(|error| error.message);
     if let Some(action) = name.strip_prefix("job_") {
         if !matches!(action, "wait" | "get" | "cancel") {
             return (failure(&format!("Unknown tool {name}"), None), false);
@@ -306,18 +349,26 @@ fn call(state: &State, name: &str, mut arguments: Value) -> (Value, bool) {
             Ok(parsed) => parsed,
             Err(message) => return (failure(&message, None), false),
         };
-        let client = match connect(false) {
+        let mut client = match mcp_client(state, false) {
             Ok(client) => client,
             Err(message) => return (failure(&format!("{message} Jobs end when the engine stops."), None), false),
         };
+        let risk = if action == "cancel" { "write" } else { "read" };
+        let run = |client: &Client, id: &str, wait: Duration| match action {
+            "wait" => client.job(id, wait, None),
+            "get" => client.job(id, Duration::ZERO, None),
+            "cancel" => client.cancel(id),
+            _ => unreachable!(),
+        };
         if !batch {
             let id = &ids[0];
-            let reply = match action {
-                "wait" => client.job(id, state.wait, None),
-                "get" => client.job(id, Duration::ZERO, None),
-                "cancel" => client.cancel(id),
-                _ => unreachable!(),
-            };
+            let mut reply = run(&client, id, state.wait);
+            if retryable(&reply, risk) {
+                match refresh_client(state, &mut client, false) {
+                    Ok(()) => reply = run(&client, id, state.wait),
+                    Err(message) => return (failure(&format!("{message} Jobs end when the engine stops."), None), false),
+                }
+            }
             let succeeded = matches!(&reply, Reply::Answer(_, body) if body.get("result").is_some());
             return (answer(reply, "read", state), succeeded);
         }
@@ -330,7 +381,10 @@ fn call(state: &State, name: &str, mut arguments: Value) -> (Value, bool) {
         let mut any_succeeded = false;
         let mut all_failed = true;
         for id in &ids {
-            let reply = client.job(id, deadline.saturating_duration_since(Instant::now()), None);
+            let mut reply = run(&client, id, deadline.saturating_duration_since(Instant::now()));
+            if retryable(&reply, risk) && refresh_client(state, &mut client, false).is_ok() {
+                reply = run(&client, id, deadline.saturating_duration_since(Instant::now()));
+            }
             match reply {
                 Reply::Answer(_, body) if body.get("job").is_some() => {
                     all_failed = false;
@@ -392,24 +446,16 @@ fn call(state: &State, name: &str, mut arguments: Value) -> (Value, bool) {
             object.remove("yes");
         }
     }
-    let mut client = match connect(true) {
+    let mut client = match mcp_client(state, true) {
         Ok(client) => client,
         Err(message) => return (failure(&message, None), false),
     };
     let mut reply = client.call(&entry.name, &arguments, yes, state.wait, None);
-    let retry = match &reply {
-        Reply::Answer(401, body) => body["error"]["code"] == "unauthorized",
-        Reply::NotSent(_) => true,
-        Reply::TooLarge(_) => false,
-        Reply::Lost(_) => entry.risk == "read",
-        Reply::Answer(..) => false,
-    };
-    if retry {
-        match engine::reconnect(&state.home, true) {
-            Ok(endpoint) => client.set_endpoint(endpoint),
-            Err(error) => return (failure(&error.message, None), false),
+    if retryable(&reply, &entry.risk) {
+        match refresh_client(state, &mut client, true) {
+            Ok(()) => reply = client.call(&entry.name, &arguments, yes, state.wait, None),
+            Err(message) => return (failure(&message, None), false),
         }
-        reply = client.call(&entry.name, &arguments, yes, state.wait, None);
     }
     let succeeded = matches!(&reply, Reply::Answer(_, body) if body.get("result").is_some());
     (answer(reply, &entry.risk, state), succeeded)
@@ -513,6 +559,59 @@ fn failure(message: &str, next: Option<String>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::ENDPOINT_FILE;
+    use crate::test_http::{endpoint_json, FakeServer};
+    use std::fs;
+
+    #[test]
+    fn cached_client_skips_health_probe_and_retries_stale_endpoint() {
+        let stamp = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let home = std::env::temp_dir().join(format!("omg-cli-mcp-{stamp}"));
+        fs::create_dir_all(home.join("run")).unwrap();
+        let stale = FakeServer::start(|_| (401, r#"{"ok":false,"error":{"code":"unauthorized","message":"stale token"}}"#));
+        fs::write(home.join(ENDPOINT_FILE), endpoint_json(stale.port, "old-token")).unwrap();
+        let state = State {
+            home: home.clone(),
+            all: false,
+            in_chat: false,
+            wait: Duration::from_secs(1),
+            client: Mutex::new(Some("test".to_owned())),
+            client_conn: Mutex::new(None),
+            catalog: Mutex::new(None),
+            catalog_mtime: Mutex::new(None),
+            last_tools_fingerprint: Mutex::new(None),
+            out: Mutex::new(std::io::stdout()),
+        };
+        // The first client comes straight from endpoint.json: no GET /v1/health before the call.
+        mcp_client(&state, false).expect("expected a client from the published endpoint");
+        assert!(stale.requests().is_empty(), "mcp_client probed the engine: {:?}", stale.requests());
+
+        // The engine restarted and published a new endpoint while the cached client still names the old one.
+        let fresh = FakeServer::start(|line| {
+            if line.starts_with("GET /v1/health ") {
+                (200, r#"{"ok":true}"#)
+            } else {
+                (200, r#"{"ok":true,"result":{"text":"done"}}"#)
+            }
+        });
+        fs::write(home.join(ENDPOINT_FILE), endpoint_json(fresh.port, "new-token")).unwrap();
+        let (value, succeeded) = call(&state, "job_get", json!({ "job_id": "j-1" }));
+        assert!(succeeded, "expected job_get to succeed: {value}");
+        assert_eq!(value["content"][0]["text"], "done");
+        assert_eq!(stale.requests(), vec!["GET /v1/jobs/j-1?wait=0 HTTP/1.1"]);
+        let refreshed = vec!["GET /v1/health HTTP/1.1".to_owned(), "GET /v1/jobs/j-1?wait=0 HTTP/1.1".to_owned()];
+        assert_eq!(fresh.requests(), refreshed);
+
+        // Later calls reuse the refreshed cached endpoint without another health probe.
+        let (value, succeeded) = call(&state, "job_get", json!({ "job_id": "j-1" }));
+        assert!(succeeded, "expected second job_get to succeed: {value}");
+        assert_eq!(value["content"][0]["text"], "done");
+        let requests = fresh.requests();
+        assert_eq!(&requests[..2], refreshed.as_slice());
+        assert_eq!(&requests[2..], ["GET /v1/jobs/j-1?wait=0 HTTP/1.1"]);
+        drop(state);
+        let _ = fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn parses_single_and_batch_job_ids() {
@@ -535,6 +634,7 @@ mod tests {
             in_chat,
             wait: WAIT,
             client: Mutex::new(None),
+            client_conn: Mutex::new(None),
             catalog: Mutex::new(None),
             catalog_mtime: Mutex::new(None),
             last_tools_fingerprint: Mutex::new(None),
@@ -559,6 +659,7 @@ mod tests {
             in_chat: true,
             wait: WAIT,
             client: Mutex::new(None),
+            client_conn: Mutex::new(None),
             catalog: Mutex::new(None),
             catalog_mtime: Mutex::new(None),
             last_tools_fingerprint: Mutex::new(None),
