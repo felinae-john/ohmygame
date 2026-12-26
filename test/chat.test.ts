@@ -896,6 +896,16 @@ describe("chats", () => {
         expect(name.endsWith(".tmp")).toBe(false);
       }
     }
+
+    // 4. Externally deleting the objects folder invalidates confirmed SHAs so the next snapshot recreates needed objects.
+    rmSync(objectsRoot, { recursive: true, force: true });
+    expect(existsSync(objectsRoot)).toBe(false);
+    const recreated = await snapshot(project);
+    expect(recreated.created).toBe(uniqueShas.size);
+    expect(recreated.files).toEqual(concurrent[0]!.files);
+    for (const sha of uniqueShas) {
+      expect(existsSync(path.join(objectsRoot, sha.slice(0, 2), sha.slice(2)))).toBe(true);
+    }
   });
 
   test("going back to a message folds what came after, puts its files back and carries on from there; a branch is a new chat", async () => {
@@ -1698,13 +1708,13 @@ describe("chats", () => {
       expect(parseSpy).toHaveBeenCalledTimes(3);
       parseSpy.mockClear();
 
-      // Incremental append: appendMeta, appendItem (UTF-8/emoji), appendTurn parse ONLY the 3 new lines.
+      // Appends through the store advance the cached transcript directly, without reparsing on the next read.
       appendMeta(project, id, { title: "Updated title", model: "model-2" });
       appendItem(project, id, { id: "2", at: "2026-01-01T00:00:02.000Z", kind: "agent", text: "中文回复 🚀" });
       appendTurn(project, id, { item: "1", session: "s1", mark: "m2" });
 
       const afterAppend = readChat(project, id)!;
-      expect(parseSpy).toHaveBeenCalledTimes(3);
+      expect(parseSpy).toHaveBeenCalledTimes(0);
       expect(afterAppend.meta).toMatchObject({ title: "Updated title", model: "model-2" });
       expect(afterAppend.items).toEqual([
         { id: "1", at: "2026-01-01T00:00:01.000Z", kind: "user", text: "你好 🎮" },
@@ -1713,11 +1723,18 @@ describe("chats", () => {
       expect(afterAppend.turns.get("1")).toEqual({ item: "1", session: "s1", mark: "m2" });
       expect(afterAppend.updatedAt).toBe("2026-01-01T00:00:02.000Z");
 
-      // Replacing an earlier item id parses only 1 line and keeps updatedAt on the last inserted item.
+      // A meta patch with an explicit undefined matches disk JSON (where the key is absent) and keeps the previous value.
+      parseSpy.mockClear();
+      appendMeta(project, id, { title: "B", model: undefined });
+      const afterUndefined = readChat(project, id)!;
+      expect(parseSpy).toHaveBeenCalledTimes(0);
+      expect(afterUndefined.meta).toMatchObject({ title: "B", model: "model-2" });
+
+      // Replacing an earlier item id stays cached and keeps updatedAt on the last inserted item.
       parseSpy.mockClear();
       appendItem(project, id, { id: "1", at: "2026-01-01T00:00:05.000Z", kind: "user", text: "你好更新 🎮" });
       const afterReplace = readChat(project, id)!;
-      expect(parseSpy).toHaveBeenCalledTimes(1);
+      expect(parseSpy).toHaveBeenCalledTimes(0);
       expect(afterReplace.items[0]).toMatchObject({ id: "1", text: "你好更新 🎮" });
       expect(afterReplace.updatedAt).toBe("2026-01-01T00:00:02.000Z");
 
@@ -1732,7 +1749,7 @@ describe("chats", () => {
         usage: { input: 100, output: 20, cacheRead: 10, cacheWrite: 0 },
       });
       const rows1 = usageRows([project], "UTC");
-      expect(parseSpy).toHaveBeenCalledTimes(1);
+      expect(parseSpy).toHaveBeenCalledTimes(0);
       expect(rows1).toMatchObject([{ date: "2026-01-02", input: 100, output: 20, turns: 1 }]);
       parseSpy.mockClear();
       expect(usageRows([project], "UTC")).toEqual(rows1);
@@ -1766,7 +1783,7 @@ describe("chats", () => {
       parseSpy.mockClear();
       appendItem(project, id, { id: "11", at: "2026-01-01T00:01:01.000Z", kind: "agent", text: "cleanly separated" });
       const afterNext = readChat(project, id)!;
-      expect(parseSpy).toHaveBeenCalledTimes(1);
+      expect(parseSpy).toHaveBeenCalledTimes(0);
       expect(afterNext.items.map((item) => item.id)).toEqual(["10", "11"]);
 
       // Unterminated torn/corrupt trailing line: skipped and repaired so subsequent appends are not glued onto it.
@@ -1792,6 +1809,43 @@ describe("chats", () => {
         expect(readChat(project, id)?.items.map((item) => item.id)).toEqual(["10", "11", "12", "13"]);
         expect(parseSpy).toHaveBeenCalledTimes(0);
       }
+
+      // Caller-owned objects and arrays passed to the store are copied, not retained, and undefined keys match disk.
+      parseSpy.mockClear();
+      const aliasId = "alias01";
+      const aliasAllowed = ["write:a.txt"];
+      const aliasOthers = { codex: { session: "s-old", seen: "1" } };
+      const aliasFork = { session: "s-fork" };
+      const aliasMeta = createChat(project, {
+        id: aliasId,
+        agent: "fake",
+        title: "Alias",
+        createdAt: "2026-01-04T00:00:00.000Z",
+        model: undefined,
+        allowed: aliasAllowed,
+        others: aliasOthers,
+        fork: aliasFork,
+      });
+      const aliasItem = { id: "1", at: "2026-01-04T00:00:01.000Z", kind: "user" as const, text: "hello", images: ["one.png"] };
+      const aliasTurn = { item: "1", session: "s1", mark: "m1" };
+      appendItem(project, aliasId, aliasItem);
+      appendTurn(project, aliasId, aliasTurn);
+      aliasAllowed.push("mutated-caller");
+      aliasOthers.codex.session = "mutated-caller";
+      aliasFork.session = "mutated-caller";
+      aliasMeta.allowed?.push("mutated-returned");
+      aliasMeta.others!.codex!.session = "mutated-returned";
+      aliasMeta.fork!.session = "mutated-returned";
+      aliasItem.text = "mutated";
+      aliasItem.images.push("two.png");
+      aliasTurn.mark = "mutated";
+      const aliased = readChat(project, aliasId)!;
+      expect(parseSpy).toHaveBeenCalledTimes(0);
+      expect("model" in aliased.meta).toBe(false);
+      expect(aliased.meta).toMatchObject({ title: "Alias", allowed: ["write:a.txt"], others: { codex: { session: "s-old", seen: "1" } }, fork: { session: "s-fork" } });
+      expect(aliased.items).toEqual([{ id: "1", at: "2026-01-04T00:00:01.000Z", kind: "user", text: "hello", images: ["one.png"] }]);
+      expect(aliased.turns.get("1")).toEqual({ item: "1", session: "s1", mark: "m1" });
+      deleteChat(project, aliasId);
 
       // deleteChat evicts cache cleanly and recreating the same id reads fresh state.
       deleteChat(project, id);
@@ -2719,6 +2773,15 @@ describe("chats", () => {
     const bulkSecond = listChatSummaries(project);
     expect(bulkSecond[0]!.meta).toMatchObject({ id: "bulk00", title: "Renamed bulk 0" });
     expect(bulkSecond[0]!.updatedAt).toBe("2026-12-20T11:00:00.000Z");
+
+    // Appends advance the cached transcript for active chats; an external append still re-reads the delta and stays accurate.
+    appendTurn(project, id, { item: "u1", session: "s1" });
+    appendItem(project, id, { id: "usage1", at: "2026-12-20T10:00:40.000Z", kind: "agent", text: "replaced" });
+    expect(readChat(project, id)?.turns.get("u1")).toEqual({ item: "u1", session: "s1" });
+    expect(listChatSummaries(project).find((entry) => entry.meta.id === id)?.updatedAt).toBe("2026-12-20T10:00:40.000Z");
+    appendFileSync(path.join(project, ".ohmygame", "chats", `${id}.jsonl`), `${JSON.stringify({ item: { id: "ext", at: "2026-12-20T12:00:00.000Z", kind: "user", text: "outside" } })}\n`);
+    expect(listChatSummaries(project).find((entry) => entry.meta.id === id)?.updatedAt).toBe("2026-12-20T12:00:00.000Z");
+    expect(readChat(project, id)?.items.find((item) => item.id === "ext")).toMatchObject({ text: "outside" });
   });
 
   test("in-place and late tool updates preserve open streaming text, never resurrect settled tools, and never hijack later turns", async () => {

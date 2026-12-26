@@ -170,32 +170,50 @@ function isValidMeta(id: string, meta: Partial<ChatMeta>): meta is ChatMeta {
   return meta.id === id && Boolean(meta.agent) && (meta.version ?? 0) <= VERSION;
 }
 
+interface ChatEntry {
+  meta?: Partial<ChatMeta>;
+  item?: ChatItem;
+  turn?: TurnPoint;
+}
+
+function applyEntry(state: ParsedChatState, value: ChatEntry): void {
+  if (value.meta) state.meta = { ...state.meta, ...value.meta };
+  if (value.item?.id) {
+    if (!state.items.has(value.item.id)) state.lastItemId = value.item.id;
+    state.items.set(value.item.id, value.item);
+  }
+  if (typeof value.turn?.item === "string") state.turns.set(value.turn.item, value.turn);
+  state.updatedAt = (state.lastItemId ? state.items.get(state.lastItemId)?.at : undefined) ?? state.meta.createdAt ?? "";
+}
+
 function applyLines(text: string, state: ParsedChatState): void {
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
-    let value: { meta?: Partial<ChatMeta>; item?: ChatItem; turn?: TurnPoint };
+    let value: ChatEntry;
     try {
       value = JSON.parse(line);
     } catch {
       continue;
     }
-    if (value.meta) state.meta = { ...state.meta, ...value.meta };
-    if (value.item?.id) {
-      if (!state.items.has(value.item.id)) state.lastItemId = value.item.id;
-      state.items.set(value.item.id, value.item);
-    }
-    if (typeof value.turn?.item === "string") state.turns.set(value.turn.item, value.turn);
+    applyEntry(state, value);
   }
-  state.updatedAt = (state.lastItemId ? state.items.get(state.lastItemId)?.at : undefined) ?? state.meta.createdAt ?? "";
+}
+
+/** Deep-clones JSON-like plain objects and arrays, omitting object keys whose value is `undefined` as `JSON.stringify` does. */
+function cloneJson<T>(value: T): T {
+  if (Array.isArray(value)) return value.map((entry) => cloneJson(entry)) as T;
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      if (entry !== undefined) out[key] = cloneJson(entry);
+    }
+    return out as T;
+  }
+  return value;
 }
 
 function cloneMeta(meta: ChatMeta): ChatMeta {
-  return {
-    ...meta,
-    ...(meta.allowed ? { allowed: [...meta.allowed] } : {}),
-    ...(meta.others ? { others: Object.fromEntries(Object.entries(meta.others).map(([agent, stay]) => [agent, { ...stay }])) } : {}),
-    ...(meta.fork ? { fork: { ...meta.fork } } : {}),
-  };
+  return cloneJson(meta);
 }
 
 export interface ChatMetaSummary {
@@ -355,25 +373,87 @@ export function chatExists(project: string, id: string): boolean {
 export function createChat(project: string, meta: Omit<ChatMeta, "version">): ChatMeta {
   mkdirSync(path.join(project, CHATS_FOLDER), { recursive: true });
   const target = file(project, meta.id);
-  const full = { version: VERSION, ...meta };
-  appendFileSync(target, `${JSON.stringify({ meta: full })}\n`, { flag: "wx" });
+  const full: ChatMeta = cloneJson({ version: VERSION, ...meta });
+  const line = Buffer.from(`${JSON.stringify({ meta: full })}\n`);
+  appendFileSync(target, line, { flag: "wx" });
   const cacheKey = path.resolve(target);
-  chatFileCache.delete(cacheKey);
   chatSummaryCache.delete(cacheKey);
   chatUsageCache.delete(cacheKey);
+  try {
+    const stat = statSync(target, { bigint: true });
+    if (Number(stat.size) === line.length) {
+      chatFileCache.set(cacheKey, {
+        meta: cloneMeta(full),
+        items: new Map(),
+        turns: new Map(),
+        updatedAt: full.createdAt,
+        sig: statSig(stat),
+        ino: stat.ino,
+        offset: line.length,
+        tail: tailOf(line, line.length),
+      });
+      return full;
+    }
+  } catch {
+    // Fall through to a cache miss: the next read rebuilds from disk.
+  }
+  chatFileCache.delete(cacheKey);
   return full;
 }
 
+/** Appends one JSONL record and advances the active transcript cache when our write is the only change. */
+function appendEntry(project: string, id: string, entry: ChatEntry): void {
+  const target = file(project, id);
+  const cacheKey = path.resolve(target);
+  let cached = chatFileCache.get(cacheKey);
+  // An external same-inode same-size rewrite changes the stat signature before our append; never mask it.
+  if (cached?.sig) {
+    try {
+      if (statSig(statSync(target, { bigint: true })) !== cached.sig) {
+        chatFileCache.delete(cacheKey);
+        cached = undefined;
+      }
+    } catch {
+      chatFileCache.delete(cacheKey);
+      cached = undefined;
+    }
+  }
+  const line = Buffer.from(`${JSON.stringify(entry)}\n`);
+  appendFileSync(target, line);
+  if (!cached || !cached.sig) return;
+  let stat: BigIntStats;
+  try {
+    stat = statSync(target, { bigint: true });
+  } catch {
+    chatFileCache.delete(cacheKey);
+    return;
+  }
+  // Another writer changed the file since our cached state: drop it and let the next read rebuild from disk.
+  if (stat.ino !== cached.ino || Number(stat.size) !== cached.offset + line.length) {
+    chatFileCache.delete(cacheKey);
+    return;
+  }
+  applyEntry(cached, {
+    ...(entry.meta ? { meta: cloneJson(entry.meta) } : {}),
+    ...(entry.item ? { item: cloneJson(entry.item) } : {}),
+    ...(entry.turn ? { turn: cloneJson(entry.turn) } : {}),
+  });
+  cached.sig = statSig(stat);
+  cached.offset += line.length;
+  cached.tail = line.length >= TAIL_CHECK_BYTES ? tailOf(line, line.length) : tailOf(Buffer.concat([cached.tail, line]), cached.tail.length + line.length);
+  chatFileCache.touch(cacheKey, cached);
+}
+
 export function appendMeta(project: string, id: string, meta: Partial<ChatMeta>): void {
-  appendFileSync(file(project, id), `${JSON.stringify({ meta })}\n`);
+  appendEntry(project, id, { meta });
 }
 
 export function appendItem(project: string, id: string, item: ChatItem): void {
-  appendFileSync(file(project, id), `${JSON.stringify({ item })}\n`);
+  appendEntry(project, id, { item });
 }
 
 export function appendTurn(project: string, id: string, turn: TurnPoint): void {
-  appendFileSync(file(project, id), `${JSON.stringify({ turn })}\n`);
+  appendEntry(project, id, { turn });
 }
 
 function readChatState(project: string, id: string): ParsedChatState | undefined {
@@ -626,7 +706,11 @@ function readChatUsageView(project: string, id: string): ChatUsageView | undefin
   );
 }
 
-function listProjectChats<T extends { updatedAt: string }>(project: string, read: (project: string, id: string) => T | undefined): T[] {
+function listProjectChats<T extends { updatedAt: string }>(
+  project: string,
+  read: (project: string, id: string) => T | undefined,
+  known?: (id: string) => T | undefined,
+): T[] {
   let names: string[];
   try {
     names = readdirSync(path.join(project, CHATS_FOLDER));
@@ -635,14 +719,17 @@ function listProjectChats<T extends { updatedAt: string }>(project: string, read
   }
   return names
     .filter((name) => name.endsWith(".jsonl"))
-    .map((name) => read(project, name.slice(0, -".jsonl".length)))
+    .map((name) => {
+      const id = name.slice(0, -".jsonl".length);
+      return known?.(id) ?? read(project, id);
+    })
     .filter((chat): chat is T => chat !== undefined)
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
 /** Every chat's metadata in the project, newest activity first, without cloning transcripts or thrashing `chatFileCache`. */
-export function listChatSummaries(project: string): ChatMetaSummary[] {
-  return listProjectChats(project, readChatSummary);
+export function listChatSummaries(project: string, known?: (id: string) => ChatMetaSummary | undefined): ChatMetaSummary[] {
+  return listProjectChats(project, readChatSummary, known);
 }
 
 /** Lightweight copied projection of chat timing/usage items, without cloning full transcripts or thrashing `chatFileCache`. */

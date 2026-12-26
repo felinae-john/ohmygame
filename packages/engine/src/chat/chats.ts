@@ -25,7 +25,7 @@ import { applyCheckpoint, checkpointDiff, clearHistory, diff, forgetProjectHashe
 import { invalidatePluginAgents } from "./agents.ts";
 import { type AgentDriver, type AgentLimit, type DriverSession, type DriverSink, isSlashControlCommand } from "./driver.ts";
 import { LIMIT_MARGIN_MS } from "./later.ts";
-import { appendItem, appendMeta, appendTurn, chatExists, createChat, deleteChat, extractDiagnosticsFromText, forgetProjectChats, handoffOf, listChatSummaries, MAX_LOADED_CHATS, readChat, redactDiagnosticText, sanitizeDiagnostics, type AgentStay, type ChatMeta, type TurnPoint } from "./store.ts";
+import { appendItem, appendMeta, appendTurn, chatExists, type ChatMetaSummary, createChat, deleteChat, extractDiagnosticsFromText, forgetProjectChats, handoffOf, listChatSummaries, MAX_LOADED_CHATS, readChat, redactDiagnosticText, sanitizeDiagnostics, type AgentStay, type ChatMeta, type TurnPoint } from "./store.ts";
 import { addProjectPermission, clearProjectPermissions, mcpToolName, permissionOf, readProjectPermissions } from "./permissions.ts";
 import { TITLE_LENGTH, foldedItems, oneLine, speakers } from "./describe.ts";
 import { stripThinking, ThinkingStripper } from "./thinking.ts";
@@ -646,16 +646,22 @@ export class Chats {
     return { agent: agent!, text: stripThinking(text).trim() };
   }
 
+  /** Summary metadata for a chat loaded in memory, so listings skip statting and reading its file. */
+  #loadedSummary(project: string, id: string): ChatMetaSummary | undefined {
+    const chat = this.#chats.get(key(project, id));
+    return chat ? { meta: chat.meta, updatedAt: chat.updatedAt } : undefined;
+  }
+
   /** The project's chats, newest first: the ones in use, or with `archived` the archived ones; a plugin page's (`panel`) only for it. */
   list(project: string, archived = false, panel?: string): ChatSummary[] {
-    const stored = listChatSummaries(project).map((chat) => this.#chats.get(key(project, chat.meta.id))?.summary() ?? summaryOf(project, chat.meta, chat.updatedAt));
+    const stored = listChatSummaries(project, (id) => this.#loadedSummary(project, id)).map((chat) => this.#chats.get(key(project, chat.meta.id))?.summary() ?? summaryOf(project, chat.meta, chat.updatedAt));
     return stored.filter((chat) => !!chat.archivedAt === archived && chat.panel === panel).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
   /** The chat named (archived or not), or the project's latest in use; undefined when the project has none. */
   find(project: string, id?: string): Chat | undefined {
     if (id === undefined) {
-      const latest = listChatSummaries(project).find((chat) => !chat.meta.archived && !chat.meta.panel);
+      const latest = listChatSummaries(project, (id) => this.#loadedSummary(project, id)).find((chat) => !chat.meta.archived && !chat.meta.panel);
       return latest && this.find(project, latest.meta.id);
     }
     const known = this.#chats.get(key(project, id));
@@ -2272,7 +2278,7 @@ export class Chats {
       turns.set(copied, { ...point, item: copied });
       appendTurn(chat.project, meta.id, { ...point, item: copied });
     }
-    const branched = new Chat(chat.project, meta, items, meta.createdAt, turns);
+    const branched = new Chat(chat.project, meta, items, items.at(-1)?.at ?? meta.createdAt, turns);
     this.#chats.set(key(chat.project, meta.id), branched);
     this.#changed(branched);
     return branched;
