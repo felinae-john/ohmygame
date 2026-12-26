@@ -149,9 +149,13 @@ test("every known project's own, for the Skills page, and one Skill's SKILL.md a
   mkdirSync(other);
   await client(other).run("project_init", {}, { yes: true });
 
+  skill(path.join(other, ".claude/skills"), "glow", "name: glow\ndescription: Shadowed by global");
+  skill(path.join(game, ".claude/skills"), "local", "name: local\ndescription: Claude only");
+  skill(path.join(game, ".agents/skills"), "local", "name: local\ndescription: Project wins");
+  skill(path.join(game, ".claude/skills"), "extra", "name: extra\ndescription: Claude only");
   const listed = (await client(temp).run("skill_list", { everywhere: true })).data as { skills: { name: string; scope: string }[]; projects: { name: string; root: string; skills: { name: string; scope: string }[] }[] };
   expect(listed.skills.map((each) => `${each.scope}:${each.name}`)).toEqual(["builtin:ohmygame", "global:glow"]);
-  expect(listed.projects.map((each) => ({ name: each.name, root: each.root, skills: each.skills.map((one) => `${one.scope}:${one.name}`) }))).toEqual([{ name: "game", root: game, skills: ["project:glow"] }]);
+  expect(listed.projects.map((each) => ({ name: each.name, root: each.root, skills: each.skills.map((one) => `${one.scope}:${one.name}`) }))).toEqual([{ name: "game", root: game, skills: ["project:glow", "project:local", "project:extra"] }]);
 
   const shown = async (input: Record<string, unknown>, cwd = game) => (await client(cwd).run("skill_show", input)).data as { skill: { scope: string; folder: string }; text: string; files: string[] };
   // The one in effect here is the project's; --scope picks the other.

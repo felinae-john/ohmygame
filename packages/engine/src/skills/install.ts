@@ -437,8 +437,9 @@ export async function copySkillClean(sourceFolder: string, targetFolder: string,
 }
 
 /** Where an installed Skill came from, if OhMyGame installed it. */
-export function recordOf(home: string, place: Place, name: string): Record_ | undefined {
-  return loadRecords(home).value.places[placeKey(place)]?.[name];
+export function recordLookup(home: string) {
+  const { places } = loadRecords(home).value;
+  return (place: Place, name: string): Record_ | undefined => places[placeKey(place)]?.[name];
 }
 
 /** All recorded Skills at `place`, by name. */

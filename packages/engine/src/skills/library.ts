@@ -416,12 +416,14 @@ export function listSkills(home: string, project?: string, snapshot?: PluginSnap
       agents: EVERY_AGENT,
     };
   };
+  return [...builtins.map(shared("builtin")), ...plugins.map(shared("plugin")), ...globals.map(shared("global")), ...(project ? projectSkills(project, winners, own) : [])];
+}
+
+export function projectSkills(project: string, shared: { has(name: string): boolean }, own = skillsIn(path.join(project, PROJECT_SKILLS))): Skill[] {
+  const local = new Set(own.map((skill) => skill.name));
   // Claude Code reads a project's .claude/skills itself (`omg setup claude` puts OhMyGame's there): listed, not handed over.
-  const claudes = project ? skillsIn(path.join(project, ".claude", "skills")).filter((skill) => !winners.has(skill.name)) : [];
+  const claudes = skillsIn(path.join(project, ".claude", "skills")).filter((skill) => !shared.has(skill.name) && !local.has(skill.name));
   return [
-    ...builtins.map(shared("builtin")),
-    ...plugins.map(shared("plugin")),
-    ...globals.map(shared("global")),
     ...own.map((skill) => ({ ...skill, scope: "project" as const, on: true, agents: EVERY_AGENT })),
     ...claudes.map((skill) => ({ ...skill, scope: "project" as const, on: true, agents: ["claude" as const] })),
   ];

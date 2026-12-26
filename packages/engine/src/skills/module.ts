@@ -18,8 +18,8 @@ import { EngineError } from "../core/errors.ts";
 import { imageMime, pictureType } from "../image/picture.ts";
 import { GitHubAccount } from "../github/account.ts";
 import { isValidRepositoryName } from "../github/commit.ts";
-import { choose, copySkillClean, devLinkSkill, folderStats, install, installedIds, isSkillModified, move, type Place, placeFolder, recordOf, recordsAt, relocateDevSkills, remove, setGlobalEnabled, setGlobalMode, stageMarketSkill, stageSource } from "./install.ts";
-import { activeProjectPlugins, globalSkills, listSkills, PROJECT_SKILLS, readSkill as readSkillFile, type Skill, SKILL_NAME, SKILL_NAME_MAX } from "./library.ts";
+import { choose, copySkillClean, devLinkSkill, folderStats, install, installedIds, isSkillModified, move, type Place, placeFolder, recordLookup, recordsAt, relocateDevSkills, remove, setGlobalEnabled, setGlobalMode, stageMarketSkill, stageSource } from "./install.ts";
+import { activeProjectPlugins, globalSkills, listSkills, PROJECT_SKILLS, projectSkills, readSkill as readSkillFile, type Skill, SKILL_NAME, SKILL_NAME_MAX } from "./library.ts";
 import { cachedMarket, type MarketIndex, marketUrl, pickMarketReadme, readMarket, readMarketReadme, resolveMarketAsset, resolveMarketAssetMap } from "./market.ts";
 import { type Collection, COVER_MAX_BYTES, prepare, publish, type PublishCover, type PublishOptions, slug } from "./publish.ts";
 import { checkSkillFolder, discoverSkillDirs, scaffoldSkillFiles, skillAuthoringSkill } from "./scaffold.ts";
@@ -235,25 +235,39 @@ export function skillsModule(): EngineModule {
       return { scope: "project", root };
     };
     /** A Skill with where it was installed from, install timestamp, dev/mode flags, and any newer market version in the cached index. */
-    const withRecords = (root: string | undefined, marketVersions?: Map<string, string>) => (skill: Skill) => {
-      const record = skill.scope === "global" ? recordOf(home, { scope: "global" }, skill.name) : skill.scope === "project" && root ? recordOf(home, { scope: "project", root }, skill.name) : undefined;
-      const latest = record?.id && record.version ? marketVersions?.get(record.id) : undefined;
-      const update = latest && latest !== record!.version ? latest : undefined;
-      return record
-        ? {
-            ...skill,
-            source: record.source,
-            ...(record.dev ? { dev: true as const } : {}),
-            ...(skill.scope === "global" ? { mode: record.mode === "on-demand" ? ("on-demand" as const) : ("always" as const) } : {}),
-            ...(record.at ? { installedAt: record.at } : {}),
-            ...(record.id ? { id: record.id, version: record.version } : {}),
-            ...(update ? { update } : {}),
-          }
-        : skill;
+    const withRecords = (root: string | undefined, latestVersion: (id: string) => string | undefined, lookup?: ReturnType<typeof recordLookup>) => {
+      let records = lookup;
+      const lookupRecord = (place: Place, name: string) => {
+        records ??= recordLookup(home);
+        return records(place, name);
+      };
+      return (skill: Skill) => {
+        const record = skill.scope === "global" ? lookupRecord({ scope: "global" }, skill.name) : skill.scope === "project" && root ? lookupRecord({ scope: "project", root }, skill.name) : undefined;
+        const latest = record?.id && record.version ? latestVersion(record.id) : undefined;
+        const update = latest && latest !== record!.version ? latest : undefined;
+        return record
+          ? {
+              ...skill,
+              source: record.source,
+              ...(record.dev ? { dev: true as const } : {}),
+              ...(skill.scope === "global" ? { mode: record.mode === "on-demand" ? ("on-demand" as const) : ("always" as const) } : {}),
+              ...(record.at ? { installedAt: record.at } : {}),
+              ...(record.id ? { id: record.id, version: record.version } : {}),
+              ...(update ? { update } : {}),
+            }
+          : skill;
+      };
     };
-    const cachedVersions = (): Map<string, string> => {
-      const cached = cachedMarket(home, marketUrl(config.get("skills.url").value));
-      return new Map((cached?.skills ?? []).map((each) => [each.id, each.release.version]));
+    // Only versioned market installs need the index. Share it within a request so refreshes are immediately visible.
+    const versionLookup = () => {
+      let versions: Map<string, string> | undefined;
+      return (id: string) => {
+        if (!versions) {
+          const cached = cachedMarket(home, marketUrl(config.get("skills.url").value));
+          versions = new Map((cached?.skills ?? []).map((each) => [each.id, each.release.version]));
+        }
+        return versions.get(id);
+      };
     };
     const where = (place: Place) => (place.scope === "global" ? "for every project" : `in ${path.basename(place.root)}`);
     /** The market's index, when it is on and can be read; for telling a market id from a GitHub repository. */
@@ -285,7 +299,7 @@ export function skillsModule(): EngineModule {
           throw new EngineError("not_found", `No Skill ${name} ${place ? where(place) : `in ${folder}`}`, { next: input.project ? "omg skill list" : "omg skill list (--project for this project's own)" });
         }
         if (place) {
-          const source = recordOf(home, place, name)?.source;
+          const source = recordLookup(home)(place, name)?.source;
           if (source?.startsWith("market:") || source?.startsWith("github:")) {
             throw new EngineError("invalid_input", `${name} came from ${source.startsWith("market:") ? "the Skills market" : "someone's GitHub repository"}; only your own Skills can be published`);
           }
@@ -362,14 +376,16 @@ export function skillsModule(): EngineModule {
         input: Type.Object({ everywhere: Type.Optional(Type.Boolean({ description: "Also each known project's own Skills, by project" })) }),
         run: async (input, context) => {
           const project = context.cwd ? await findProject(context.cwd) : undefined;
-          const versions = cachedVersions();
-          const skills = listSkills(home, project, plugins.snapshot()).map(withRecords(project, versions));
+          const versions = versionLookup();
+          const lookup = recordLookup(home);
+          const skills = listSkills(home, project, plugins.snapshot()).map(withRecords(project, versions, lookup));
+          const shared = input.everywhere ? new Set(skills.filter((skill) => skill.scope !== "project").map((skill) => skill.name)) : undefined;
           // The Skills page: every known game project's own Skills, beside the ones for all of them.
           // Plugin and Skill Studio workspaces hold internal meta-skills (`ohmygame-plugin`, `ohmygame-skill`) that aren't game skills.
-          const projects = input.everywhere
+          const projects = shared
             ? (await ProjectRegistry.for(home).list()).flatMap(({ name, title, root, missing, kind }) => {
                 if (missing || kind !== "game") return [];
-                const own = listSkills(home, root, plugins.snapshot()).filter((skill) => skill.scope === "project").map(withRecords(root, versions));
+                const own = projectSkills(root, shared).map(withRecords(root, versions, lookup));
                 return own.length ? [{ name, ...(title ? { title } : {}), root, skills: own }] : [];
               })
             : undefined;
@@ -640,7 +656,7 @@ export function skillsModule(): EngineModule {
             }
           }
           const stats = folderStats(skill.folder);
-          const detailed = { ...withRecords(project, cachedVersions())(skill), size: stats.size, scripts: stats.scripts };
+          const detailed = { ...withRecords(project, versionLookup())(skill), size: stats.size, scripts: stats.scripts };
           return {
             text: text ?? `${file}: ${bytes.length} bytes, not text`,
             data: {
@@ -726,7 +742,7 @@ export function skillsModule(): EngineModule {
             const staged = await stageMarketSkill(home, listed);
             try {
               // Revalidate after download in case the Skill was removed or reinstalled concurrently.
-              const current = recordOf(home, place, name);
+              const current = recordLookup(home)(place, name);
               if (!current || current.id !== record.id || current.version !== record.version || !existsSync(path.join(folder, "SKILL.md"))) continue;
               await install(home, place, staged, staged.skills, true);
               updated.push({ name: listed.name, id: listed.id, from: record.version!, to: listed.release.version });
@@ -1031,7 +1047,7 @@ export function skillsModule(): EngineModule {
           if (!skill) throw new EngineError("not_found", `No Skill ${input.name}${input.scope ? ` (${input.scope})` : ""} here`, { next: "omg skill list" });
           const registry = ProjectRegistry.for(home);
           const allProjects = await registry.list();
-          const record = skill.scope === "global" ? recordOf(home, { scope: "global" }, skill.name) : undefined;
+          const record = skill.scope === "global" ? recordLookup(home)({ scope: "global" }, skill.name) : undefined;
           const isClaudeOnly = skill.scope === "project" && skill.agents.length === 1 && skill.agents[0] === "claude";
           const isMarketOrGitHub = Boolean(record?.source?.startsWith("market:") || record?.source?.startsWith("github:"));
           const canMove = (skill.scope === "project" && !isClaudeOnly) || (skill.scope === "global" && !isMarketOrGitHub);
