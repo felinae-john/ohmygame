@@ -7,7 +7,7 @@ import path from "node:path";
 import { SEMVER_TAG } from "./archive.ts";
 import { CATEGORIES, MANIFEST, type Manifest, MAX_ICON_BYTES } from "./manifest.ts";
 import { type IndexedPlugin, MAX_ARCHIVE_BYTES } from "./market.ts";
-import { readTemplate, templatesOf } from "../project/templates.ts";
+import { readTemplate, templateSummaries } from "../project/templates.ts";
 import { readSkill, skillsOf } from "../skills/library.ts";
 import { pluginFiles } from "./scaffold.ts";
 
@@ -79,7 +79,7 @@ export async function folderProblems(root: string, manifest: Manifest): Promise<
 export async function indexedPlugin(root: string, manifest: Manifest, id: string, icon?: string): Promise<IndexedPlugin> {
   const categories = manifest.categories?.filter((item) => CATEGORIES.includes(item));
   const pages = manifest.pages?.map(({ id: pageId, place, title }) => ({ id: pageId, place, ...(title ? { title } : {}) }));
-  const templates = (await templatesOf(root, manifest)).map(({ name, title }) => ({ name, title }));
+  const templates = await templateSummaries(root, manifest);
   const skills = skillsOf(root, manifest.skills);
   const agents = manifest.agents?.map((agent) => agent.id);
   return {

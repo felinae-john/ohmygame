@@ -22,7 +22,7 @@ import { readResponseBytes } from "../packages/engine/src/core/network.ts";
 import { pluginHost, retryFetch } from "../packages/engine/src/plugins/host.ts";
 import { ManagedProcesses } from "../packages/engine/src/plugins/processes.ts";
 import { checkEntry, readManifest } from "../packages/engine/src/plugins/manifest.ts";
-import { environment, findPrograms } from "../packages/engine/src/plugins/programs.ts";
+import { environment, findProgram, findPrograms } from "../packages/engine/src/plugins/programs.ts";
 import { packPlugin } from "../packages/engine/src/plugins/publish.ts";
 import { PLUGIN_PROJECT_NOTES, pluginSkillFiles } from "../packages/engine/src/plugins/plugin-skill.ts";
 import { readPluginSnapshot } from "../packages/engine/src/plugins/inventory.ts";
@@ -2378,6 +2378,9 @@ describe("the Godot plugin", () => {
     touchExe(path.join(pathDir, "Godot_v4.10-stable_win64_console.exe"));
     const arm64 = touchExe(path.join(pathDir, "Godot_v4.4-stable_windows_arm64.exe"));
     const win32 = touchExe(path.join(pathDir, "Godot_v4.3-stable_win32.exe"));
+    expect(findProgram(godotProgram, undefined, { ...baseEnv, PATH: pathDir }, "win32")).toBe(v410);
+    const overrideEnv = { ...baseEnv, get PATH(): string { throw new Error("A valid override should skip PATH discovery"); } };
+    expect(findProgram({ ...godotProgram, pointed: v43 }, undefined, overrideEnv, "win32")).toBe(v43);
     expect(findPrograms(godotProgram, undefined, { ...baseEnv, PATH: pathDir }, "win32")).toEqual([v410, v43, arm64, win32]);
 
     // 2. %LOCALAPPDATA% (direct Programs/Godot + WinGet Links + WinGet Packages).

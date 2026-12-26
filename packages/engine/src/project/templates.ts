@@ -72,22 +72,29 @@ export async function pluginTemplates(home: string, snapshot?: PluginSnapshot): 
   const current = snapshot ?? readPluginSnapshot(home);
   const found: Template[] = [];
   for (const plugin of current.active) {
-    found.push(...(await templatesOf(plugin.folder, plugin.manifest)));
+    const templates = await templatesOf(plugin.folder, plugin.manifest);
+    if (!templates.length) continue;
+    const icon = await iconOf(plugin.folder, plugin.manifest);
+    for (const template of templates) found.push(icon ? { ...template, icon } : template);
   }
   return found;
 }
 
 /** The templates of the plugin in `root`: each folder in its `templates` with a template.json. */
-export async function templatesOf(root: string, manifest: Manifest): Promise<Template[]> {
+async function templatesOf(root: string, manifest: Manifest): Promise<Template[]> {
   if (!manifest.templates) return [];
   const folder = path.join(root, manifest.templates);
-  const icon = await iconOf(root, manifest);
   const found: Template[] = [];
   for (const name of (await readdir(folder).catch(() => [] as string[])).filter((name) => TEMPLATE_NAME.test(name)).sort()) {
     const template = await readTemplate(path.join(folder, name), `${manifest.name}/${name}`);
-    if (template) found.push({ ...template, plugin: manifest.name, ...(icon ? { icon } : {}) });
+    if (template) found.push({ ...template, plugin: manifest.name });
   }
   return found;
+}
+
+/** Plugin listings and checks need only the template names and titles. */
+export async function templateSummaries(root: string, manifest: Manifest) {
+  return (await templatesOf(root, manifest)).map(({ name, title }) => ({ name, title }));
 }
 
 /** The engine's templates, then the plugins'. */

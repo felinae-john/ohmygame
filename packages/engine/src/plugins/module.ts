@@ -14,7 +14,7 @@ import { EngineError } from "../core/errors.ts";
 import type { Check, EngineModule } from "../core/module.ts";
 import { changeSettings, chosenPlugin, claimStudioFolder, findProject, PROJECT_FILE, projectFileText, projectPlugins, projectPluginsFrom, projectRoot } from "../project/paths.ts";
 import { ProjectRegistry } from "../project/registry.ts";
-import { DEFAULT_GITIGNORE, pluginTemplates, templatesOf } from "../project/templates.ts";
+import { DEFAULT_GITIGNORE, templateSummaries } from "../project/templates.ts";
 import { skillsOf } from "../skills/library.ts";
 import { providerKeys } from "../providers/module.ts";
 import { isOfficialSource, officialMarketSource, officialSharedProvider, PROVIDERS, sharedProvider } from "../providers/specs.ts";
@@ -1550,7 +1550,7 @@ export function pluginsModule(): EngineModule {
             const { manifest } = staged;
             await replaceable(manifest.name, staged.source);
             const earlier = (await readState()).plugins[manifest.name];
-            const templates = (await templatesOf(staged.root, manifest)).map(({ name, title }) => ({ name, title }));
+            const templates = await templateSummaries(staged.root, manifest);
             const skills = skillsOf(staged.root, manifest.skills);
             const reviewId = reviews.issue("add", await candidateFingerprint(staged, earlier));
             return {
@@ -2109,7 +2109,7 @@ export function pluginsModule(): EngineModule {
           runnable(manifest);
           await replaceable(manifest.name, root);
           const earlier = installedOf(await readState(), manifest.name);
-          const templates = (await templatesOf(root, manifest)).map(({ name, title }) => ({ name, title }));
+          const templates = await templateSummaries(root, manifest);
           const skills = skillsOf(root, manifest.skills);
           const reviewId = reviews.issue("dev", await candidateFingerprint({ root, manifest, source: root }, earlier));
           return {
@@ -2280,7 +2280,11 @@ export function pluginsModule(): EngineModule {
           const starredSet = new Set(starred);
           const state = await readState();
           const setKeys = readKeys();
-          const templates = await pluginTemplates(home, inventory.snapshot());
+          const ai = new Set(state.ai);
+          const templates = new Map<string, Awaited<ReturnType<typeof templateSummaries>>>();
+          for (const { folder, manifest } of inventory.snapshot().active) {
+            if (manifest.templates) templates.set(manifest.name, await templateSummaries(folder, manifest));
+          }
           // A newer version that comes with this version of OhMyGame (after `omg update`); GitHub releases aren't asked here.
           const bundled = bundledPluginsSync(release);
           const marketVersions = cachedMarketVersions();
@@ -2370,7 +2374,7 @@ export function pluginsModule(): EngineModule {
               entries: current?.entries ?? [],
               ...(provides.length ? { provides } : {}),
               ...agentsOf(manifest),
-              templates: templates.filter((template) => template.plugin === name).map(({ name, title }) => ({ name, title })),
+              templates: templates.get(name) ?? [],
               skills: installed.disabled || incompatible ? [] : skillsOf(path.join(folder, name), manifest?.skills),
               keys: Object.fromEntries(
                 secrets.map((key) => [
@@ -2383,7 +2387,7 @@ export function pluginsModule(): EngineModule {
               ),
               ...keyFacts(manifest, shippedOne),
               uses: usesOf(manifest),
-              ...(allowsAi(name) ? { ai: true } : {}),
+              ...(ai.has(name) ? { ai: true } : {}),
               ...(errorCount ? { errorCount } : {}),
               ...(runningProcesses ? { runningProcesses } : {}),
               problems: installed.disabled ? [] : (current?.problems ?? ["Not loaded"]),
@@ -2423,7 +2427,7 @@ export function pluginsModule(): EngineModule {
                 hasCommands: false,
                 ...(made.length ? { provides: made } : {}),
                 ...agentsOf(manifest),
-                templates: incompatible ? [] : (await templatesOf(shippedFolder, manifest)).map(({ name, title }) => ({ name, title })),
+                templates: incompatible ? [] : await templateSummaries(shippedFolder, manifest),
                 skills: incompatible ? [] : skillsOf(shippedFolder, manifest.skills),
                 keys: Object.fromEntries(Object.keys(manifest.secrets).map((key) => [key, Boolean(setKeys[manifest.name]?.[key] || providerSet[sharedProvider(manifest.name, key)?.id ?? ""])])),
                 ...keyFacts(manifest),
@@ -2448,7 +2452,7 @@ export function pluginsModule(): EngineModule {
                   ...keyFacts(manifest),
                   uses: usesOf(manifest),
                   programs: Object.entries(manifest.programs).map(([program, about]) => ({ name: program, about: about.about, found: Boolean(programAt(manifest.name, program, about)) })),
-                  templates: (await templatesOf(folder, manifest)).map(({ name, title }) => ({ name, title })),
+                  templates: await templateSummaries(folder, manifest),
                   skills: skillsOf(folder, manifest.skills),
                   ...agentsOf(manifest),
                   ...(manifest.pages ? { pages: pagesOf(manifest) } : {}),
